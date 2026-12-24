@@ -1,0 +1,40 @@
+================================================================================================
+Coalesced RDD , large scale
+================================================================================================
+
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
+Coalesced RDD:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+----------------------------------------------------------------------------------------------------------------------------
+Coalesce Num Partitions: 100 Num Hosts: 1               225            247          30          0.4        2254.4       1.0X
+Coalesce Num Partitions: 100 Num Hosts: 5               106            113          10          0.9        1062.2       2.1X
+Coalesce Num Partitions: 100 Num Hosts: 10              136            153          15          0.7        1358.8       1.7X
+Coalesce Num Partitions: 100 Num Hosts: 20               94             98           5          1.1         938.4       2.4X
+Coalesce Num Partitions: 100 Num Hosts: 40               90             92           3          1.1         900.9       2.5X
+Coalesce Num Partitions: 100 Num Hosts: 80              154            158           4          0.7        1536.2       1.5X
+Coalesce Num Partitions: 500 Num Hosts: 1               397            409          10          0.3        3973.7       0.6X
+Coalesce Num Partitions: 500 Num Hosts: 5               158            162           4          0.6        1580.8       1.4X
+Coalesce Num Partitions: 500 Num Hosts: 10              131            134           4          0.8        1312.2       1.7X
+Coalesce Num Partitions: 500 Num Hosts: 20              166            171           4          0.6        1657.8       1.4X
+Coalesce Num Partitions: 500 Num Hosts: 40              104            106           2          1.0        1044.7       2.2X
+Coalesce Num Partitions: 500 Num Hosts: 80               98            101           3          1.0         981.5       2.3X
+Coalesce Num Partitions: 1000 Num Hosts: 1              693            699           6          0.1        6929.4       0.3X
+Coalesce Num Partitions: 1000 Num Hosts: 5              220            223           3          0.5        2203.2       1.0X
+Coalesce Num Partitions: 1000 Num Hosts: 10             217            225           7          0.5        2169.6       1.0X
+Coalesce Num Partitions: 1000 Num Hosts: 20             134            136           3          0.7        1339.4       1.7X
+Coalesce Num Partitions: 1000 Num Hosts: 40             113            113           0          0.9        1125.3       2.0X
+Coalesce Num Partitions: 1000 Num Hosts: 80             110            112           4          0.9        1096.8       2.1X
+Coalesce Num Partitions: 5000 Num Hosts: 1             3065           3070           8          0.0       30645.8       0.1X
+Coalesce Num Partitions: 5000 Num Hosts: 5              810            826          14          0.1        8100.1       0.3X
+Coalesce Num Partitions: 5000 Num Hosts: 10             463            495          41          0.2        4630.5       0.5X
+Coalesce Num Partitions: 5000 Num Hosts: 20             292            299           7          0.3        2915.8       0.8X
+Coalesce Num Partitions: 5000 Num Hosts: 40             191            197           9          0.5        1913.2       1.2X
+Coalesce Num Partitions: 5000 Num Hosts: 80             152            155           6          0.7        1516.0       1.5X
+Coalesce Num Partitions: 10000 Num Hosts: 1            5643           5699          48          0.0       56430.1       0.0X
+Coalesce Num Partitions: 10000 Num Hosts: 5            1674           1739         112          0.1       16744.3       0.1X
+Coalesce Num Partitions: 10000 Num Hosts: 10            865            871           9          0.1        8650.3       0.3X
+Coalesce Num Partitions: 10000 Num Hosts: 20            480            500          30          0.2        4804.1       0.5X
+Coalesce Num Partitions: 10000 Num Hosts: 40            289            297           8          0.3        2889.4       0.8X
+Coalesce Num Partitions: 10000 Num Hosts: 80            196            199           3          0.5        1957.1       1.2X
+
+
