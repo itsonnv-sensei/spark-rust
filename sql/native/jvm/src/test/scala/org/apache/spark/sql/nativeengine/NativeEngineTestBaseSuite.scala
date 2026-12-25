@@ -17,7 +17,11 @@
 
 package org.apache.spark.sql.nativeengine
 
-import org.scalatest.exceptions.TestFailedException
+import scala.concurrent.duration._
+
+import org.scalatest.exceptions.{TestFailedDueToTimeoutException, TestFailedException}
+
+import org.apache.spark.sql.util.ArrowUtils
 
 /** Kiểm tra chính khung test: nó phải báo hỏng khi engine không chạy hoặc khi kết quả lệch. */
 class NativeEngineTestBaseSuite extends NativeEngineTestBase {
@@ -45,12 +49,25 @@ class NativeEngineTestBaseSuite extends NativeEngineTestBase {
   }
 
   test("lỗi trong task giữ đủ điều kiện lỗi và vị trí trong câu truy vấn") {
+    // Hàm rand khiến câu truy vấn luôn do Spark chạy.
     val e = intercept[TestFailedException] {
-      checkNative("select 10 / (id - 1) from range(3)", "spark.sql.ansi.enabled" -> "true")
+      checkNative("select 10 / (id - 1), rand(1) from range(3)",
+        "spark.sql.ansi.enabled" -> "true")
     }
     // Hai lần chạy cho cùng một lỗi, nên chỉ còn thiếu toán tử Rust.
     assert(e.getMessage.contains("chạy hoàn toàn bằng Spark"))
     assert(e.getMessage.contains("DIVIDE_BY_ZERO"))
     assert(e.getMessage.contains("10 / (id - 1)"))
+  }
+
+  test("báo hỏng khi còn bộ nhớ Arrow chưa trả") {
+    val allocator = ArrowUtils.rootAllocator.newChildAllocator("test rò rỉ", 0, Long.MaxValue)
+    try {
+      val buffer = allocator.buffer(64)
+      try {
+        val e = intercept[TestFailedDueToTimeoutException](checkCleanup(100.milliseconds))
+        assert(e.getMessage.contains("bộ nhớ Arrow chưa trả hết"))
+      } finally buffer.close()
+    } finally allocator.close()
   }
 }

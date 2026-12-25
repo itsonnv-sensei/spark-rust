@@ -21,7 +21,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod error;
+pub mod exec;
 pub mod expr;
+pub mod ffi;
+pub mod plan;
 pub mod types;
 
 /// Mã sinh từ `engine.proto`.

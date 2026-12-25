@@ -31,6 +31,7 @@ Chưa thay đổi hành vi của engine. Bộ test SQL được giữ nguyên đ
 |---|---|
 | `core` | Lập lịch, shuffle, quản lý bộ nhớ |
 | `sql/catalyst`, `sql/core` | Phân tích, tối ưu và thực thi SQL |
+| `sql/native/engine`, `sql/native/jvm` | Engine Rust cho Spark SQL, xem [hướng dẫn](sql/native/engine/README.md) |
 | `sql/native/rust` | Bộ SDK Rust để viết nguồn dữ liệu |
 | `sql/hive`, `sql/hive-thriftserver` | Kết nối Hive và Thrift Server |
 | `sql/connect` | Spark Connect |

@@ -19,6 +19,12 @@
 //! [`evaluate_where`] và [`evaluate_prefix`] giữ cho lỗi xuất hiện đúng dòng và đúng lúc như Spark,
 //! theo mục 5 và 6 của `HO_TRO.md`.
 
+mod arithmetic;
+mod cast;
+mod comparison;
+mod conditional;
+mod logic;
+
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -58,21 +64,34 @@ pub fn compile(expr: &proto::Expression, context: &CompileContext) -> Result<Exp
         .kind
         .as_ref()
         .ok_or_else(|| EngineError::internal(format!("biểu thức {} rỗng", expr.id)))?;
-    match kind {
+    let result_type = data_type.clone();
+    let compiled = match kind {
         Kind::Column(index) => column(*index, data_type, context),
-        Kind::Literal(literal) => {
-            // Kiểm tra ngay lúc dựng để lỗi kế hoạch không lộ ra giữa chừng.
-            literal_array(literal, &data_type, 1)?;
-            Ok(Arc::new(LiteralExpr {
-                literal: literal.clone(),
-                data_type,
-            }))
-        }
-        _ => Err(EngineError::internal(format!(
-            "biểu thức {} chưa được hỗ trợ",
-            expr.id
-        ))),
+        Kind::Literal(value) => literal(value, data_type),
+        Kind::BinaryArithmetic(e) => arithmetic::binary(expr.id, data_type, e, context),
+        Kind::UnaryArithmetic(e) => arithmetic::unary(expr.id, data_type, e, context),
+        Kind::Comparison(e) => comparison::compare(e, context),
+        Kind::In(e) => comparison::in_list(e, context),
+        Kind::Logical(e) => logic::logical(e, context),
+        Kind::UnaryPredicate(e) => logic::unary_predicate(e, context),
+        Kind::Coalesce(e) => conditional::coalesce(data_type, e, context),
+        Kind::CaseWhen(e) => conditional::case_when(data_type, e, context),
+        Kind::Cast(e) => cast::cast(expr.id, data_type, e, context),
+    }?;
+    if compiled.data_type() != &result_type {
+        return Err(EngineError::internal(format!(
+            "biểu thức {} có kiểu {} nhưng kế hoạch ghi {result_type}",
+            expr.id,
+            compiled.data_type()
+        )));
     }
+    Ok(compiled)
+}
+
+/// Dựng một biểu thức con bắt buộc phải có.
+fn compile_child(expr: Option<&proto::Expression>, context: &CompileContext) -> Result<ExprRef> {
+    let expr = expr.ok_or_else(|| EngineError::internal("biểu thức thiếu biểu thức con"))?;
+    compile(expr, context)
 }
 
 #[derive(Debug)]
@@ -115,6 +134,15 @@ impl SparkExpr for ColumnExpr {
 struct LiteralExpr {
     literal: proto::Literal,
     data_type: DataType,
+}
+
+fn literal(literal: &proto::Literal, data_type: DataType) -> Result<ExprRef> {
+    // Kiểm tra ngay lúc dựng để lỗi kế hoạch không lộ ra giữa chừng.
+    literal_array(literal, &data_type, 1)?;
+    Ok(Arc::new(LiteralExpr {
+        literal: literal.clone(),
+        data_type,
+    }))
 }
 
 impl SparkExpr for LiteralExpr {

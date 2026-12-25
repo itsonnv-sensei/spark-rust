@@ -23,7 +23,7 @@ import org.apache.spark.sql.execution.SparkPlan
 
 /** Mã lý do trả về Spark, đúng như mục 8 của HO_TRO.md. */
 private[sql] object FallbackReason extends Enumeration {
-  val DISABLED, JAVA_VERSION, LIBRARY_NOT_FOUND, OPERATOR, DATA_TYPE, COLLATION, EXPRESSION,
+  val JAVA_VERSION, LIBRARY_NOT_FOUND, OPERATOR, DATA_TYPE, COLLATION, EXPRESSION,
     EVAL_MODE, CAST, NON_DETERMINISTIC = Value
 }
 
@@ -47,7 +47,4 @@ private[sql] object Fallback extends Logging {
 
   /** Các lý do đã ghi cho riêng toán tử này. */
   def of(plan: SparkPlan): Seq[Fallback] = plan.getTagValue(Tag).getOrElse(Nil)
-
-  /** Các lý do đã ghi trong cả cây kế hoạch. */
-  def in(plan: SparkPlan): Seq[Fallback] = plan.collect { case p => of(p) }.flatten.distinct
 }

@@ -43,13 +43,16 @@ Cột "Đợt" cho biết khi nào phần đó có mặt. Trước đợt đó, 
 
 | Toán tử Spark | Điều kiện để chạy bằng Rust | Đợt |
 |---|---|---|
-| Nguồn dữ liệu native có luồng Arrow | Mọi cột có kiểu ở mục 1 | 2 |
-| `ProjectExec` | Mọi biểu thức có trong mục 3 và 4 | 3 |
-| `FilterExec` | Điều kiện có trong mục 3 và 4 | 3 |
+| `ProjectExec`, `FilterExec` chỉ gồm cột, `as` và hằng số | Mọi cột vào và ra có kiểu ở mục 1 | 2 |
+| `ProjectExec`, `FilterExec` có biểu thức | Mọi biểu thức có trong mục 3 và 4 | 3 |
 | Đọc Parquet, `HashAggregateExec` | Bổ sung khi vào đợt 4 | 4 |
 | Toán tử khác | – | Spark |
 
 - Chỉ thay toán tử khi mọi cột vào và ra đều có kiểu được hỗ trợ.
+- Các toán tử được hỗ trợ nằm liền nhau gộp thành một `NativeExec`.
+- Đầu vào là dòng của bất kỳ toán tử Spark nào, được đổi sang Arrow theo từng batch. Mỗi batch dừng ở `spark.sql.execution.arrow.maxRecordsPerBatch` dòng hoặc `spark.sql.execution.arrow.maxBytesPerBatch` byte.
+- Truy vấn streaming luôn do Spark chạy.
+- Biểu thức lồng quá sâu, khoảng 27 phép tính lồng nhau, do Spark chạy. Chuỗi `AND` và `OR` không bị giới hạn này.
 - Một biểu thức không hỗ trợ thì cả toán tử chứa nó trả về Spark, không tách đôi.
 - Biểu thức không tất định (`rand`, `uuid`, ...), subquery và UDF trả về Spark.
 
@@ -73,9 +76,12 @@ Tất cả thuộc đợt 3, trừ các dòng ghi khác.
 | `COALESCE`, `IF`, `CASE` | Mọi kiểu ở mục 1 | Theo biểu thức con | Theo biểu thức con | – |
 | Tất cả phép trên với DECIMAL | DECIMAL | Đợt 4 | Đợt 4 | Đợt 4 |
 
+Trước đợt 4, phép trên DECIMAL trả về Spark với mã `EXPRESSION`. `try_abs`, `try_negative` trên số nguyên có mã `EVAL_MODE`.
+
 - Số 0 âm cũng là số 0 khi kiểm tra chia cho 0.
 - `x % -1` với x nhỏ nhất cho kết quả 0, không phải lỗi. Rust phải dùng `wrapping_rem`.
 - `pmod` theo đúng công thức của `MathUtils.pmod`, kể cả khi số chia âm.
+- `IN` với hơn 10 hằng số được Spark đổi thành `InSet`. Khi giá trị là NaN và danh sách có null nhưng không có NaN, engine trả về null như mã Spark sinh ra. Spark chạy thông dịch trả về false.
 - `IN` với danh sách rỗng trả về Spark, vì kết quả còn phụ thuộc `spark.sql.legacy.nullInEmptyListBehavior`.
 
 ## 4. CAST
@@ -90,7 +96,9 @@ Tất cả thuộc đợt 3. Kiểu nguồn ở cột trái.
 | DATE | Spark | Spark | Spark | Rust |
 | Kiểu khác | Spark | Spark | Spark | Spark |
 
-CAST sang cùng kiểu luôn do bộ tối ưu của Spark bỏ đi, không tới được Rust.
+CAST sang cùng kiểu không được gửi sang Rust.
+
+DATE sang STRING trả về Spark khi `spark.sql.legacy.timeParserPolicy` là `LEGACY`, vì chế độ đó dùng lịch cũ.
 
 | Trường hợp | LEGACY | ANSI | TRY |
 |---|---|---|---|
@@ -115,6 +123,8 @@ Rust tính theo cột, Spark tính từng dòng và bỏ qua phần không cần
 | `COALESCE` | Từ trái sang | Các vế trước đều null |
 | `IF`, `CASE` | Điều kiện | Điều kiện là true thì tính giá trị; ngược lại tính nhánh kế |
 
+Điều kiện của `FilterExec` gồm nhiều phần nối bằng `AND`. Spark có thể đổi chỗ các phần `IS NOT NULL`, nên JVM viết lại điều kiện theo thứ tự của `GeneratePredicateHelper.filterEvaluation` trước khi gửi. Rust chỉ việc tính `AND` từ trái sang.
+
 Chỉ cần lọc dòng khi phần tính sau có thể báo lỗi (`can_raise`). Phần không thể báo lỗi được tính trên cả batch để nhanh hơn.
 
 ## 6. Báo lỗi
@@ -126,7 +136,7 @@ Rust không tự viết thông điệp lỗi. Khi một dòng có lỗi:
 3. Spark ném ra đúng lỗi của nó, gồm điều kiện lỗi, thông điệp và vị trí trong câu truy vấn.
 4. Nếu `eval` không ném lỗi, hai bên đang hiểu khác nhau: JVM báo `INTERNAL_ERROR` kèm mã biểu thức.
 
-**Dòng lỗi phải là dòng đầu tiên theo thứ tự đọc.** Khi một batch có lỗi ở dòng k, toán tử tính lại các dòng trước k, trả chúng ra, rồi mới báo lỗi ở lần đọc kế tiếp. Nhờ vậy `LIMIT` dừng trước dòng lỗi thì câu truy vấn vẫn thành công như Spark.
+**Dòng lỗi phải là dòng đầu tiên theo thứ tự đọc.** Khi một batch có lỗi ở dòng k, toán tử tính lại các dòng trước k, trả chúng ra, rồi mới báo lỗi ở lần đọc kế tiếp. Lỗi của toán tử Spark nằm dưới đoạn Rust cũng theo quy tắc này. Nhờ vậy `LIMIT` dừng trước dòng lỗi thì câu truy vấn vẫn thành công như Spark.
 
 ## 7. Số thực
 
@@ -136,11 +146,10 @@ Rust không tự viết thông điệp lỗi. Khi một dòng có lỗi:
 
 ## 8. Lý do trả về Spark
 
-`checkFallback` so đúng các mã này. Mỗi lý do được ghi vào log kèm tên toán tử hoặc biểu thức.
+Test so đúng các mã này. Mỗi lý do được gắn vào toán tử và ghi vào log, kèm tên phần không được hỗ trợ. Khi engine bị tắt bằng cấu hình thì không ghi gì.
 
 | Mã | Nghĩa |
 |---|---|
-| `DISABLED` | Engine đang tắt |
 | `JAVA_VERSION` | Java dưới 22 |
 | `LIBRARY_NOT_FOUND` | Không nạp được thư viện native |
 | `OPERATOR` | Toán tử chưa hỗ trợ |
@@ -154,4 +163,8 @@ Rust không tự viết thông điệp lỗi. Khi một dòng có lỗi:
 ## 9. Khác biệt đã biết
 
 - Dữ liệu đi qua engine được gom theo batch, nên số dòng đã đọc từ nguồn có thể nhiều hơn Spark khi có `LIMIT`. Kết quả không đổi.
+- Ở chế độ ANSI, engine có thể báo lỗi mà Spark không báo. Khi sinh mã, Spark chỉ tính một cột của `Project` lúc toán tử phía trên cần tới nó, ví dụ sau khi join đã loại dòng. Engine luôn tính đủ mọi cột, giống Spark khi tắt `spark.sql.codegen.wholeStage`.
+- Khi một dòng có nhiều lỗi, câu truy vấn hỏng ở cả hai bên nhưng lỗi được báo có thể khác:
+  - Spark báo lỗi của biểu thức con dùng chung trước, engine báo theo thứ tự cột.
+  - Với phép chia ở chế độ ANSI mà hai vế đều không thể null, Spark báo chia cho 0 trước khi tính vế trái. Engine tính vế trái trước, giống Spark khi tắt sinh mã.
 - Khi có luật dạng cột, Spark không còn ghi thẳng dạng cột vào nguồn native. Xem `ApplyColumnarRulesAndInsertTransitions`.

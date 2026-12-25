@@ -19,7 +19,11 @@ package org.apache.spark.sql.nativeengine
 
 import java.lang.{Double => JDouble, Float => JFloat}
 
+import scala.concurrent.duration._
 import scala.util.control.NonFatal
+
+import org.apache.logging.log4j.{Level, LogManager}
+import org.apache.logging.log4j.core.Logger
 
 import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.sql.{DataFrame, Row}
@@ -27,18 +31,59 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.internal.StaticSQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.util.ArrowUtils
+import org.apache.spark.util.Utils
 
 /**
  * Khung test so engine với Spark. Kết quả đúng luôn lấy từ Spark khi tắt engine, không viết tay.
  *
  * Mọi test phải dùng [[checkNative]] hoặc [[checkFallback]]. Engine tự quay về Spark khi không hỗ
  * trợ, nên chỉ so kết quả thì test vẫn qua dù Rust chưa chạy dòng nào.
+ *
+ * Sau mỗi test, khung tự kiểm tra engine đã trả hết tài nguyên, xem [[checkCleanup]].
  */
 trait NativeEngineTestBase extends SharedSparkSession with AdaptiveSparkPlanHelper {
 
-  override protected def sparkConf: SparkConf =
-    super.sparkConf.set(StaticSQLConf.SPARK_SESSION_EXTENSIONS.key,
-      NativeEngineConf.EXTENSIONS_CLASS)
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(StaticSQLConf.SPARK_SESSION_EXTENSIONS.key, NativeEngineConf.EXTENSIONS_CLASS)
+    .set(NativeEngineConf.LIBRARY_PATH.key, sys.props("spark.nativeEngine.test.library"))
+
+  // Lỗi khi đóng tài nguyên chỉ được ghi vào log, nên phải đọc log mới thấy
+  private val cleanupLoggers =
+    Seq(Utils.getClass.getName.stripSuffix("$"), classOf[NativeEngine].getName)
+      .map(LogManager.getLogger(_).asInstanceOf[Logger])
+  private var cleanupErrors: LogAppender = _
+
+  override protected def beforeEach(): Unit = {
+    super.beforeEach()
+    cleanupErrors = new LogAppender("lỗi dọn dẹp của engine")
+    cleanupErrors.setThreshold(Level.ERROR)
+    cleanupErrors.start()
+    cleanupLoggers.foreach(_.addAppender(cleanupErrors))
+  }
+
+  override protected def afterEach(): Unit = {
+    try checkCleanup() finally {
+      cleanupLoggers.foreach(_.removeAppender(cleanupErrors))
+      super.afterEach()
+    }
+  }
+
+  /** Không còn lần chạy nào mở, bộ nhớ Arrow đã trả hết và không có lỗi khi đóng tài nguyên. */
+  protected def checkCleanup(maxWait: FiniteDuration = 10.seconds): Unit = {
+    // Task bị huỷ có thể kết thúc sau khi câu truy vấn đã trả lỗi, nên phải chờ
+    eventually(timeout(maxWait), interval(20.milliseconds)) {
+      assert(NativeEngine.openExecutions() == 0, "lần chạy của engine chưa đóng")
+      val allocator = ArrowUtils.rootAllocator
+      assert(allocator.getAllocatedMemory == 0 && allocator.getChildAllocators.isEmpty,
+        s"bộ nhớ Arrow chưa trả hết:\n${allocator.toVerboseString}")
+    }
+    val errors = cleanupErrors.loggingEvents
+    errors.headOption.foreach { first =>
+      fail(s"${errors.size} lỗi khi đóng tài nguyên, lỗi đầu: " +
+        first.getMessage.getFormattedMessage, first.getThrown)
+    }
+  }
 
   /** Kết quả của một lần chạy: các dòng, hoặc lỗi mà người dùng thấy. */
   protected sealed trait Outcome
@@ -49,11 +94,24 @@ trait NativeEngineTestBase extends SharedSparkSession with AdaptiveSparkPlanHelp
       parameters: Map[String, String],
       fragments: Seq[String]) extends Outcome
 
-  /** Chạy bằng Spark rồi bằng engine, so kết quả hoặc lỗi, và bắt buộc có toán tử Rust. */
-  protected def checkNative(query: String, confs: (String, String)*): Unit = {
+  /**
+   * Chạy bằng Spark rồi bằng engine, so kết quả hoặc lỗi, và bắt buộc có toán tử Rust.
+   * Trả về kế hoạch đã chạy để kiểm tra thêm.
+   */
+  protected def checkNative(query: String, confs: (String, String)*): SparkPlan = {
     val (native, plan) = compare(query, confs)
     assert(nativePlans(plan).nonEmpty,
       s"Câu truy vấn chạy hoàn toàn bằng Spark.\n${describe(query, native, plan)}")
+    plan
+  }
+
+  /** Như [[checkNative]], nhưng phải còn phần chạy bằng Spark với đúng lý do mong đợi. */
+  protected def checkPartlyNative(
+      query: String, reason: FallbackReason.Value, confs: (String, String)*): SparkPlan = {
+    val plan = checkNative(query, confs: _*)
+    assert(fallbacks(plan).exists(_.reason == reason),
+      s"Không thấy lý do $reason, chỉ có ${fallbacks(plan)}.\nKế hoạch:\n$plan")
+    plan
   }
 
   /** Như [[checkNative]], nhưng bắt buộc không có toán tử Rust và có đúng lý do mong đợi. */
@@ -62,9 +120,9 @@ trait NativeEngineTestBase extends SharedSparkSession with AdaptiveSparkPlanHelp
     val (native, plan) = compare(query, confs)
     assert(nativePlans(plan).isEmpty,
       s"Câu truy vấn đáng lẽ phải chạy bằng Spark.\n${describe(query, native, plan)}")
-    val reasons = collectWithSubqueries(plan) { case p => Fallback.of(p) }.flatten
-    assert(reasons.exists(_.reason == reason),
-      s"Không thấy lý do $reason, chỉ có $reasons.\n${describe(query, native, plan)}")
+    assert(fallbacks(plan).exists(_.reason == reason),
+      s"Không thấy lý do $reason, chỉ có ${fallbacks(plan)}." +
+        s"\n${describe(query, native, plan)}")
   }
 
   /** Chạy một khối ở cả hai chế độ ANSI và LEGACY. */
@@ -76,6 +134,9 @@ trait NativeEngineTestBase extends SharedSparkSession with AdaptiveSparkPlanHelp
 
   protected def nativePlans(plan: SparkPlan): Seq[SparkPlan] =
     collectWithSubqueries(plan) { case p: NativePlan => p }
+
+  protected def fallbacks(plan: SparkPlan): Seq[Fallback] =
+    collectWithSubqueries(plan) { case p => Fallback.of(p) }.flatten.distinct
 
   private def compare(query: String, confs: Seq[(String, String)]): (Outcome, SparkPlan) =
     withSQLConf(confs: _*) {

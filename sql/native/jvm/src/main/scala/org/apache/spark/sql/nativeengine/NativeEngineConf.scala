@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.nativeengine
 
-import org.apache.spark.internal.config.ConfigEntry
+import org.apache.spark.internal.config.{ConfigEntry, OptionalConfigEntry}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.internal.SQLConf
 
@@ -32,6 +32,14 @@ private[sql] object NativeEngineConf {
     .version("5.0.0")
     .booleanConf
     .createWithDefault(true)
+
+  val LIBRARY_PATH: OptionalConfigEntry[String] =
+    SQLConf.buildConf("spark.sql.nativeEngine.libraryPath")
+      .doc("Đường dẫn tuyệt đối tới thư viện native của engine, giống nhau trên mọi máy. " +
+        "Khi không đặt, thư viện được tìm theo java.library.path.")
+      .version("5.0.0")
+      .stringConf
+      .createOptional
 }
 
 /** Đánh dấu toán tử thật sự chạy bằng Rust. Test dựa vào đây để biết engine có chạy hay không. */

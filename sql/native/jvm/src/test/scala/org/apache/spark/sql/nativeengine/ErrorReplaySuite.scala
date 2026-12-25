@@ -43,6 +43,10 @@ class ErrorReplaySuite extends NativeEngineTestBase {
       .createOrReplaceTempView("t")
   }
 
+  // Biểu thức gốc và lỗi mẫu phải lấy từ Spark, không phải từ engine.
+  private val sparkOnly: Seq[(String, String)] =
+    Seq("spark.sql.ansi.enabled" -> "true", NativeEngineConf.ENABLED.key -> "false")
+
   private def integral(v: Long): ProtoLiteral = ProtoLiteral.newBuilder().setIntegral(v).build()
 
   private def double(v: Double): ProtoLiteral = ProtoLiteral.newBuilder().setDouble(v).build()
@@ -75,7 +79,7 @@ class ErrorReplaySuite extends NativeEngineTestBase {
 
   cases.foreach { case (expr, operands, condition) =>
     test(s"lỗi ném lại giống Spark: $expr") {
-      withSQLConf("spark.sql.ansi.enabled" -> "true") {
+      withSQLConf(sparkOnly: _*) {
         val expected = outcomeOf(spark.sql(s"select $expr as c from t").collect())
         val original = shipped(expr)
         val actual = outcomeOf(ErrorReplay.raise(original, operands))
@@ -96,7 +100,7 @@ class ErrorReplaySuite extends NativeEngineTestBase {
   }
 
   test("Rust báo lỗi ở giá trị mà Spark tính được thì báo lỗi nội bộ") {
-    withSQLConf("spark.sql.ansi.enabled" -> "true") {
+    withSQLConf(sparkOnly: _*) {
       val e = intercept[SparkException] {
         ErrorReplay.raise(shipped("i % zero"), Seq(integral(7), integral(2)))
       }
