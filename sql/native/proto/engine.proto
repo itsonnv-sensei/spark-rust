@@ -1,0 +1,281 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package spark.sql.nativeengine;
+
+option java_package = "org.apache.spark.sql.nativeengine.proto";
+option java_multiple_files = true;
+
+// Một đoạn kế hoạch chạy trong một task. JVM tạo ở driver, Rust đọc ở executor.
+message PlanFragment {
+  // Phiên bản định dạng. Rust từ chối chạy nếu khác phiên bản nó hiểu.
+  uint32 version = 1;
+  Operator root = 2;
+  // Múi giờ của phiên, gắn vào kiểu TIMESTAMP của dữ liệu Arrow.
+  string session_time_zone = 3;
+  // Số dòng tối đa của mỗi batch đầu ra.
+  uint32 batch_size = 4;
+}
+
+message Operator {
+  repeated Operator children = 1;
+  // Các cột đầu ra, đúng thứ tự của toán tử Spark tương ứng.
+  repeated Field output = 2;
+  oneof kind {
+    Input input = 10;
+    Project project = 11;
+    Filter filter = 12;
+  }
+  // Để dành cho đọc Parquet và tổng hợp băm.
+  reserved 13, 14;
+}
+
+// Dữ liệu do JVM đưa vào qua luồng Arrow.
+message Input {
+  // Vị trí trong mảng inputs của SparkEngineOpenInfo.
+  uint32 index = 1;
+}
+
+message Project {
+  // Mỗi biểu thức ứng với một cột đầu ra.
+  repeated Expression expressions = 1;
+}
+
+message Filter {
+  // Chỉ giữ dòng có kết quả true. Dòng false và null bị loại.
+  Expression condition = 1;
+}
+
+message Field {
+  string name = 1;
+  DataType type = 2;
+  bool nullable = 3;
+}
+
+message DataType {
+  oneof kind {
+    PrimitiveType primitive = 1;
+    DecimalType decimal = 2;
+  }
+}
+
+enum PrimitiveType {
+  PRIMITIVE_TYPE_UNSPECIFIED = 0;
+  BOOLEAN = 1;
+  BYTE = 2;
+  SHORT = 3;
+  INT = 4;
+  LONG = 5;
+  FLOAT = 6;
+  DOUBLE = 7;
+  // Chỉ collation nhị phân. Trong Rust luôn là Arrow Binary, xem HO_TRO.md.
+  STRING = 8;
+  BINARY = 9;
+  // Số ngày tính từ 1970-01-01.
+  DATE = 10;
+  // Số micro giây tính từ 1970-01-01 theo UTC.
+  TIMESTAMP = 11;
+  // Số micro giây, không gắn múi giờ.
+  TIMESTAMP_NTZ = 12;
+}
+
+message DecimalType {
+  uint32 precision = 1;
+  uint32 scale = 2;
+}
+
+message Expression {
+  // Số thứ tự duy nhất trong đoạn. JVM dùng nó để tìm biểu thức gốc khi có lỗi.
+  uint32 id = 1;
+  // Kiểu kết quả do Spark quyết định. Rust không tự suy ra kiểu.
+  DataType type = 2;
+  oneof kind {
+    // Vị trí cột trong đầu ra của toán tử con.
+    uint32 column = 10;
+    Literal literal = 11;
+    BinaryArithmetic binary_arithmetic = 12;
+    UnaryArithmetic unary_arithmetic = 13;
+    Comparison comparison = 14;
+    Logical logical = 15;
+    UnaryPredicate unary_predicate = 16;
+    In in = 17;
+    Coalesce coalesce = 18;
+    CaseWhen case_when = 19;
+    Cast cast = 20;
+  }
+}
+
+// Không đặt trường nào nghĩa là NULL. Kiểu của giá trị nằm ở Expression.type.
+message Literal {
+  oneof value {
+    bool boolean = 1;
+    // Dùng cho BYTE, SHORT, INT, LONG, DATE, TIMESTAMP và TIMESTAMP_NTZ.
+    sint64 integral = 2;
+    float float = 3;
+    double double = 4;
+    // STRING và BINARY giữ nguyên byte. DECIMAL là số nguyên bù hai, byte cao trước.
+    bytes bytes = 5;
+  }
+}
+
+enum EvalMode {
+  EVAL_MODE_UNSPECIFIED = 0;
+  // Tràn số thì quay vòng, chia cho 0 thì trả về null.
+  LEGACY = 1;
+  // Tràn số và chia cho 0 đều báo lỗi.
+  ANSI = 2;
+  // Tràn số và chia cho 0 đều trả về null.
+  TRY = 3;
+}
+
+message BinaryArithmetic {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    ADD = 1;
+    SUBTRACT = 2;
+    MULTIPLY = 3;
+    DIVIDE = 4;
+    INTEGRAL_DIVIDE = 5;
+    REMAINDER = 6;
+    PMOD = 7;
+  }
+  Op op = 1;
+  EvalMode mode = 2;
+  Expression left = 3;
+  Expression right = 4;
+}
+
+message UnaryArithmetic {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    NEGATE = 1;
+    ABS = 2;
+  }
+  Op op = 1;
+  // Chỉ dùng LEGACY hoặc ANSI.
+  EvalMode mode = 2;
+  Expression child = 3;
+}
+
+message Comparison {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    EQUAL = 1;
+    // Toán tử so sánh bằng coi hai null là bằng nhau, không bao giờ trả về null.
+    EQUAL_NULL_SAFE = 2;
+    LESS_THAN = 3;
+    LESS_THAN_OR_EQUAL = 4;
+    GREATER_THAN = 5;
+    GREATER_THAN_OR_EQUAL = 6;
+  }
+  Op op = 1;
+  Expression left = 2;
+  Expression right = 3;
+}
+
+message Logical {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    AND = 1;
+    OR = 2;
+  }
+  Op op = 1;
+  Expression left = 2;
+  Expression right = 3;
+}
+
+message UnaryPredicate {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    NOT = 1;
+    IS_NULL = 2;
+    IS_NOT_NULL = 3;
+  }
+  Op op = 1;
+  Expression child = 2;
+}
+
+message In {
+  Expression value = 1;
+  // Chỉ nhận hằng số, cùng kiểu với value, có thể là NULL.
+  repeated Literal list = 2;
+}
+
+message Coalesce {
+  repeated Expression children = 1;
+}
+
+// IF được chuyển thành CASE có một nhánh.
+message CaseWhen {
+  message Branch {
+    Expression condition = 1;
+    Expression value = 2;
+  }
+  repeated Branch branches = 1;
+  // Không có thì kết quả là null.
+  Expression otherwise = 2;
+}
+
+message Cast {
+  EvalMode mode = 1;
+  Expression child = 2;
+}
+
+// Lỗi Rust trả về cho JVM qua spark_engine_last_error.
+message EngineError {
+  oneof kind {
+    ExpressionError expression = 1;
+    // Lỗi do luồng đầu vào phía JVM. JVM ném lại lỗi gốc mà nó đã giữ.
+    InputError input = 2;
+    OutOfMemoryError out_of_memory = 3;
+    // Task bị huỷ.
+    Cancelled cancelled = 4;
+    // Lỗi của chính engine, gồm cả panic. JVM báo là INTERNAL_ERROR.
+    string internal = 5;
+  }
+}
+
+// JVM thay các giá trị này vào biểu thức gốc rồi tính lại, nên lỗi giống hệt Spark.
+message ExpressionError {
+  uint32 expression_id = 1;
+  // Giá trị của từng biểu thức con ở dòng lỗi, đúng thứ tự con của biểu thức.
+  repeated Literal operands = 2;
+}
+
+message InputError {
+  uint32 index = 1;
+}
+
+message OutOfMemoryError {
+  int64 requested_bytes = 1;
+  int64 granted_bytes = 2;
+}
+
+message Cancelled {}
+
+// Số đo của một lần chạy, đọc qua spark_engine_metrics.
+message Metrics {
+  // Theo thứ tự duyệt trước của cây toán tử.
+  repeated OperatorMetrics operators = 1;
+}
+
+message OperatorMetrics {
+  int64 output_rows = 1;
+  int64 output_batches = 2;
+  // Thời gian tính của riêng toán tử, không gồm toán tử con.
+  int64 elapsed_nanos = 3;
+}

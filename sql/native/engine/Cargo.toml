@@ -1,0 +1,55 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "spark-native-engine"
+version = "0.1.0"
+edition = "2021"
+# DataFusion 54 cần Rust 1.88, cao hơn SDK nguồn dữ liệu nên tách workspace riêng.
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+description = "Engine thực thi SQL của Spark viết bằng Rust"
+
+[lib]
+name = "spark_native_engine"
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+
+[dependencies]
+arrow = { version = "58.3", default-features = false, features = ["ffi"] }
+# Chỉ lấy crate con cần dùng, không lấy cả gói datafusion để giảm RAM khi biên dịch.
+datafusion-common = { version = "54.2", default-features = false }
+datafusion-execution = { version = "54.2", default-features = false }
+datafusion-physical-expr = { version = "54.2", default-features = false }
+datafusion-physical-plan = { version = "54.2", default-features = false }
+futures = "0.3"
+log = "0.4"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[build-dependencies]
+prost-build = "0.14"
+# Trình biên dịch protobuf thuần Rust, nên máy build không cần cài protoc.
+protox = "0.9"
+
+[profile.dev]
+# Bỏ thông tin debug để giảm RAM và đĩa khi biên dịch.
+debug = false
+
+[profile.release]
+# Panic phải bắt được ở ranh giới C để đổi thành lỗi của Spark.
+panic = "unwind"
