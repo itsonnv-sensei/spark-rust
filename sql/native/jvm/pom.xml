@@ -36,6 +36,9 @@
     <scalatest.version>3.2.19</scalatest.version>
     <test.heap>2g</test.heap>
     <native.library.path>${project.basedir}/../engine/target/debug/libspark_native_engine.so</native.library.path>
+    <!-- Chọn file SQL của Spark cho SqlFileSuite bằng biểu thức chính quy, rỗng là không chạy. -->
+    <native.sql.files></native.sql.files>
+    <native.random.seed></native.random.seed>
   </properties>
 
   <repositories>
@@ -189,6 +192,9 @@
           <systemProperties>
             <spark.testing>1</spark.testing>
             <spark.nativeEngine.test.library>${native.library.path}</spark.nativeEngine.test.library>
+            <spark.nativeEngine.test.sqlFiles>${native.sql.files}</spark.nativeEngine.test.sqlFiles>
+            <spark.nativeEngine.test.seed>${native.random.seed}</spark.nativeEngine.test.seed>
+            <spark.test.home>${project.basedir}/../../..</spark.test.home>
             <spark.ui.enabled>false</spark.ui.enabled>
           </systemProperties>
         </configuration>

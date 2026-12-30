@@ -18,6 +18,7 @@
 package org.apache.spark.sql.nativeengine;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -34,9 +35,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.time.DateTimeException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -47,6 +50,7 @@ import org.apache.spark.internal.SparkLogger;
 import org.apache.spark.internal.SparkLoggerFactory;
 import org.apache.spark.sql.nativeengine.proto.EngineError;
 import org.apache.spark.sql.nativeengine.proto.Metrics;
+import org.apache.spark.sql.nativeengine.serde.TimeZoneSerde;
 
 /** Gọi engine Rust qua giao diện C trong engine.h, mỗi JVM chỉ nạp một thư viện. */
 final class NativeEngine {
@@ -59,6 +63,42 @@ final class NativeEngine {
     long acquireMemory(long bytes);
 
     void releaseMemory(long bytes);
+
+    /**
+     * Đọc length byte từ offset, trên luồng của task. length bằng 0 là engine báo vị trí để
+     * Spark đọc tiếp.
+     */
+    default void readFile(long offset, long length, MemorySegment target) throws IOException {
+      throw new IOException("Lần chạy này không đọc file");
+    }
+
+    /** Đường dẫn chưa có file cho một file tạm. */
+    default String newSpillFile() throws IOException {
+      throw new IOException("Lần chạy này không ghi file tạm");
+    }
+
+    /**
+     * Tính một biểu thức cho cả batch, đối số và kết quả là địa chỉ của ArrowArray. Mã trả về theo
+     * engine.h. Chỉ được gọi trên luồng của task.
+     */
+    default long evaluate(long expression, long arguments, long result) {
+      throw new UnsupportedOperationException("Lần chạy này không tính biểu thức của Spark");
+    }
+
+    /**
+     * Gộp một batch vào bảng nhóm state của hàm gộp, ghi số byte của bảng vào bytes. Mã trả về
+     * theo engine.h. Chỉ được gọi trên luồng của task.
+     */
+    default long updateAggregate(
+        long expression, long state, boolean merge, long arguments, MemorySegment bytes) {
+      throw new UnsupportedOperationException("Lần chạy này không gộp bằng hàm của Spark");
+    }
+
+    /** Lấy vùng đệm hoặc kết quả của các nhóm rồi bỏ bảng nhóm, quy ước như updateAggregate. */
+    default long finishAggregate(
+        long expression, long state, long groups, boolean evaluate, long result) {
+      throw new UnsupportedOperationException("Lần chạy này không gộp bằng hàm của Spark");
+    }
   }
 
   /** Không nạp hoặc không khởi tạo được thư viện. */
@@ -93,10 +133,11 @@ final class NativeEngine {
   private static final SparkLogger LOGGER = SparkLoggerFactory.getLogger(NativeEngine.class);
 
   private static final String LIBRARY_NAME = "spark_native_engine";
-  private static final int ABI_VERSION = 1;
+  private static final int ABI_VERSION = 8;
 
   private static final AtomicLong NEXT_TASK = new AtomicLong(1);
   private static final ConcurrentHashMap<Long, TaskHooks> TASKS = new ConcurrentHashMap<>();
+  private static final AtomicInteger OPEN_TABLES = new AtomicInteger();
 
   // Sink luôn được gọi ngay trên luồng đang gọi hàm C, nên ThreadLocal đủ, không cần bảng tra.
   private static final ThreadLocal<byte[]> SINK_BYTES = new ThreadLocal<>();
@@ -109,7 +150,10 @@ final class NativeEngine {
   private final MethodHandle openFunction;
   private final MethodHandle lastErrorFunction;
   private final MethodHandle metricsFunction;
+  private final MethodHandle spillFunction;
   private final MethodHandle closeFunction;
+  private final MethodHandle buildTableFunction;
+  private final MethodHandle freeTableFunction;
 
   private NativeEngine(String requestedPath, Path file) throws LoadException {
     this.requestedPath = requestedPath;
@@ -130,7 +174,15 @@ final class NativeEngine {
       ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG);
     lastErrorFunction = downcall(linker, library, "spark_engine_last_error", read);
     metricsFunction = downcall(linker, library, "spark_engine_metrics", read);
+    spillFunction = downcall(linker, library, "spark_engine_spill",
+      FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
     closeFunction = downcall(linker, library, "spark_engine_close",
+      FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG));
+    buildTableFunction = downcall(linker, library, "spark_engine_build_table",
+      FunctionDescriptor.of(ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+    freeTableFunction = downcall(linker, library, "spark_engine_free_table",
       FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG));
 
     checkAbiVersion(abiVersion);
@@ -172,9 +224,80 @@ final class NativeEngine {
     return TASKS.size();
   }
 
+  /** Số bảng băm chưa giải phóng, để test phát hiện rò rỉ. */
+  static int openTables() {
+    return OPEN_TABLES.get();
+  }
+
+  /**
+   * Dựng bảng băm từ JoinTable và luồng của bên dựng. Người gọi phải giải phóng handle trả về
+   * bằng freeTable một lần, hooks chỉ dùng trong lời gọi này.
+   */
+  long buildTable(byte[] definition, long inputStream, TaskHooks hooks) {
+    long task = NEXT_TASK.getAndIncrement();
+    TASKS.put(task, hooks);
+    try (Arena arena = Arena.ofConfined()) {
+      MemorySegment bytes = arena.allocateFrom(ValueLayout.JAVA_BYTE, definition);
+      MemorySegment outHandle = arena.allocate(ValueLayout.JAVA_LONG);
+
+      SINK_BYTES.remove();
+      int status;
+      try {
+        status = (int) buildTableFunction.invokeExact(bytes, (long) definition.length, task,
+          MemorySegment.ofAddress(inputStream), outHandle, Ffm.SINK, 0L);
+      } catch (Throwable e) {
+        throw unchecked(e);
+      }
+      byte[] error = takeSinkBytes();
+      if (status != 0) {
+        throw new EngineException(toError(error, "spark_engine_build_table", status));
+      }
+      OPEN_TABLES.incrementAndGet();
+      return outHandle.get(ValueLayout.JAVA_LONG, 0);
+    } finally {
+      TASKS.remove(task);
+    }
+  }
+
+  /** Bỏ tham chiếu của JVM tới bảng, lần chạy đang mở vẫn dùng tiếp được. */
+  void freeTable(long handle) {
+    if (handle == 0) {
+      return;
+    }
+    try {
+      freeTableFunction.invokeExact(handle);
+    } catch (Throwable e) {
+      throw unchecked(e);
+    }
+    OPEN_TABLES.decrementAndGet();
+  }
+
   /** inputStreams và outputStream là địa chỉ các struct ArrowArrayStream do người gọi cấp phát. */
   Execution open(
       byte[] plan, long[] inputStreams, long partition, TaskHooks hooks, long outputStream) {
+    return open(plan, inputStreams, partition, hooks, outputStream, null);
+  }
+
+  /** Như trên, split là FileSplit dạng protobuf, null khi kế hoạch không có ParquetScan. */
+  Execution open(
+      byte[] plan,
+      long[] inputStreams,
+      long partition,
+      TaskHooks hooks,
+      long outputStream,
+      byte[] split) {
+    return open(plan, inputStreams, partition, hooks, outputStream, split, new long[0]);
+  }
+
+  /** Như trên, tables là handle các bảng băm mà kế hoạch dùng, theo đúng vị trí. */
+  Execution open(
+      byte[] plan,
+      long[] inputStreams,
+      long partition,
+      TaskHooks hooks,
+      long outputStream,
+      byte[] split,
+      long[] tables) {
     Objects.requireNonNull(hooks, "hooks");
     long task = NEXT_TASK.getAndIncrement();
     TASKS.put(task, hooks);
@@ -192,6 +315,13 @@ final class NativeEngine {
       info.set(ValueLayout.JAVA_LONG, Ffm.N_INPUTS, inputStreams.length);
       info.set(ValueLayout.JAVA_LONG, Ffm.TASK, task);
       info.set(ValueLayout.JAVA_LONG, Ffm.PARTITION, partition);
+      info.set(ValueLayout.ADDRESS, Ffm.SPLIT, split == null
+        ? MemorySegment.NULL
+        : arena.allocateFrom(ValueLayout.JAVA_BYTE, split));
+      info.set(ValueLayout.JAVA_LONG, Ffm.SPLIT_LENGTH, split == null ? 0 : split.length);
+      info.set(ValueLayout.ADDRESS, Ffm.TABLES,
+        arena.allocateFrom(ValueLayout.JAVA_LONG, tables));
+      info.set(ValueLayout.JAVA_LONG, Ffm.N_TABLES, tables.length);
       MemorySegment outHandle = arena.allocate(ValueLayout.JAVA_LONG);
 
       SINK_BYTES.remove();
@@ -261,6 +391,18 @@ final class NativeEngine {
         }
       }
       throw new EngineException(internalError("spark_engine_metrics", status));
+    }
+
+    /** Ép engine ghi bớt dữ liệu ra đĩa. Lỗi được luồng đầu ra báo lại ở lần đọc kế tiếp. */
+    synchronized void spill(long bytes) {
+      if (closed) {
+        return;
+      }
+      try {
+        int ignored = (int) spillFunction.invokeExact(handle, bytes);
+      } catch (Throwable e) {
+        throw unchecked(e);
+      }
     }
 
     @Override
@@ -370,9 +512,12 @@ final class NativeEngine {
   }
 
   private static String describe(EngineError error) {
-    String detail = error.getKindCase() == EngineError.KindCase.INTERNAL
-      ? ": " + error.getInternal()
-      : "";
+    String detail = switch (error.getKindCase()) {
+      case INTERNAL -> ": " + error.getInternal();
+      case UNSUPPORTED_FILE -> ": " + error.getUnsupportedFile();
+      case FILE -> ": " + error.getFile();
+      default -> "";
+    };
     return "Engine native báo lỗi " + error.getKindCase() + detail;
   }
 
@@ -416,6 +561,108 @@ final class NativeEngine {
       }
     } catch (Throwable e) {
       logFailure("release_memory", e);
+    }
+  }
+
+  private static int readFile(long task, long offset, long length, MemorySegment buffer) {
+    try {
+      TaskHooks hooks = TASKS.get(task);
+      if (hooks == null) {
+        return 1;
+      }
+      // Con trỏ của mảng rỗng có thể không hợp lệ nên không đưa ra ngoài
+      hooks.readFile(
+          offset, length, length == 0 ? MemorySegment.NULL : buffer.reinterpret(length));
+      return 0;
+    } catch (Throwable e) {
+      // Hooks giữ ngoại lệ này để ném sau hoặc để Spark đọc lại file, nên không phải lỗi nặng
+      LOGGER.debug("Engine native không đọc được file", e);
+      return 1;
+    }
+  }
+
+  private static long spillFile(long task, MemorySegment buffer, long capacity) {
+    try {
+      TaskHooks hooks = TASKS.get(task);
+      if (hooks == null) {
+        return -1;
+      }
+      byte[] path = hooks.newSpillFile().getBytes(StandardCharsets.UTF_8);
+      if (path.length > capacity) {
+        return -2;
+      }
+      MemorySegment.copy(
+        path, 0, buffer.reinterpret(capacity), ValueLayout.JAVA_BYTE, 0, path.length);
+      return path.length;
+    } catch (Throwable e) {
+      logFailure("spill_file", e);
+      return -1;
+    }
+  }
+
+  private static long evaluate(
+      long task, long expression, MemorySegment arguments, MemorySegment result) {
+    try {
+      TaskHooks hooks = TASKS.get(task);
+      return hooks == null
+        ? -2
+        : hooks.evaluate(expression, arguments.address(), result.address());
+    } catch (Throwable e) {
+      logFailure("evaluate", e);
+      return -2;
+    }
+  }
+
+  private static long aggregateUpdate(
+      long task,
+      long expression,
+      long state,
+      int merge,
+      MemorySegment arguments,
+      MemorySegment bytes) {
+    try {
+      TaskHooks hooks = TASKS.get(task);
+      return hooks == null
+        ? -2
+        : hooks.updateAggregate(expression, state, merge != 0, arguments.address(),
+          bytes.reinterpret(Long.BYTES));
+    } catch (Throwable e) {
+      logFailure("aggregate_update", e);
+      return -2;
+    }
+  }
+
+  private static long aggregateFinish(
+      long task, long expression, long state, long groups, int evaluate, MemorySegment result) {
+    try {
+      TaskHooks hooks = TASKS.get(task);
+      return hooks == null
+        ? -2
+        : hooks.finishAggregate(expression, state, groups, evaluate != 0, result.address());
+    } catch (Throwable e) {
+      logFailure("aggregate_finish", e);
+      return -2;
+    }
+  }
+
+  private static long timeZone(
+      MemorySegment name, long length, MemorySegment buffer, long capacity) {
+    try {
+      byte[] rules;
+      try {
+        String id = new String(copy(name, length), StandardCharsets.UTF_8);
+        rules = TimeZoneSerde.rules(id).toByteArray();
+      } catch (DateTimeException e) {
+        return -1;
+      }
+      if (rules.length <= capacity) {
+        MemorySegment.copy(
+          rules, 0, buffer.reinterpret(capacity), ValueLayout.JAVA_BYTE, 0, rules.length);
+      }
+      return rules.length;
+    } catch (Throwable e) {
+      logFailure("time_zone", e);
+      return -2;
     }
   }
 
@@ -465,7 +712,13 @@ final class NativeEngine {
       ValueLayout.ADDRESS.withName("is_cancelled"),
       ValueLayout.ADDRESS.withName("acquire_memory"),
       ValueLayout.ADDRESS.withName("release_memory"),
-      ValueLayout.ADDRESS.withName("log"));
+      ValueLayout.ADDRESS.withName("log"),
+      ValueLayout.ADDRESS.withName("read_file"),
+      ValueLayout.ADDRESS.withName("time_zone"),
+      ValueLayout.ADDRESS.withName("spill_file"),
+      ValueLayout.ADDRESS.withName("evaluate"),
+      ValueLayout.ADDRESS.withName("aggregate_update"),
+      ValueLayout.ADDRESS.withName("aggregate_finish"));
 
     // structLayout không tự chèn padding và báo lỗi nếu thành viên bị lệch hàng
     static final StructLayout OPEN_INFO = MemoryLayout.structLayout(
@@ -474,7 +727,11 @@ final class NativeEngine {
       ValueLayout.ADDRESS.withName("inputs"),
       ValueLayout.JAVA_LONG.withName("n_inputs"),
       ValueLayout.JAVA_LONG.withName("task"),
-      ValueLayout.JAVA_LONG.withName("partition"));
+      ValueLayout.JAVA_LONG.withName("partition"),
+      ValueLayout.ADDRESS.withName("split"),
+      ValueLayout.JAVA_LONG.withName("split_length"),
+      ValueLayout.ADDRESS.withName("tables"),
+      ValueLayout.JAVA_LONG.withName("n_tables"));
 
     static final long PLAN = offset(OPEN_INFO, "plan");
     static final long PLAN_LENGTH = offset(OPEN_INFO, "plan_length");
@@ -482,6 +739,10 @@ final class NativeEngine {
     static final long N_INPUTS = offset(OPEN_INFO, "n_inputs");
     static final long TASK = offset(OPEN_INFO, "task");
     static final long PARTITION = offset(OPEN_INFO, "partition");
+    static final long SPLIT = offset(OPEN_INFO, "split");
+    static final long SPLIT_LENGTH = offset(OPEN_INFO, "split_length");
+    static final long TABLES = offset(OPEN_INFO, "tables");
+    static final long N_TABLES = offset(OPEN_INFO, "n_tables");
 
     static final MemorySegment SINK = upcall("sink",
       MethodType.methodType(void.class, long.class, MemorySegment.class, long.class),
@@ -509,6 +770,39 @@ final class NativeEngine {
         MethodType.methodType(void.class, int.class, MemorySegment.class, long.class),
         FunctionDescriptor.ofVoid(
           ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)));
+      host.set(ValueLayout.ADDRESS, offset(HOST_LAYOUT, "read_file"), upcall("readFile",
+        MethodType.methodType(
+          int.class, long.class, long.class, long.class, MemorySegment.class),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+          ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS)));
+      host.set(ValueLayout.ADDRESS, offset(HOST_LAYOUT, "spill_file"), upcall("spillFile",
+        MethodType.methodType(long.class, long.class, MemorySegment.class, long.class),
+        FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+          ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)));
+      host.set(ValueLayout.ADDRESS, offset(HOST_LAYOUT, "evaluate"), upcall("evaluate",
+        MethodType.methodType(
+          long.class, long.class, long.class, MemorySegment.class, MemorySegment.class),
+        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+          ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS)));
+      host.set(ValueLayout.ADDRESS, offset(HOST_LAYOUT, "aggregate_update"),
+        upcall("aggregateUpdate",
+          MethodType.methodType(long.class, long.class, long.class, long.class, int.class,
+            MemorySegment.class, MemorySegment.class),
+          FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS)));
+      host.set(ValueLayout.ADDRESS, offset(HOST_LAYOUT, "aggregate_finish"),
+        upcall("aggregateFinish",
+          MethodType.methodType(long.class, long.class, long.class, long.class, long.class,
+            int.class, MemorySegment.class),
+          FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS)));
+      host.set(ValueLayout.ADDRESS, offset(HOST_LAYOUT, "time_zone"), upcall("timeZone",
+        MethodType.methodType(
+          long.class, MemorySegment.class, long.class, MemorySegment.class, long.class),
+        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+          ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)));
       return host;
     }
 

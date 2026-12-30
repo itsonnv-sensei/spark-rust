@@ -266,7 +266,7 @@ class IntegerArithmeticSuite extends NativeEngineTestBase {
     checkNative(good, all: _*)
     assertSucceeds(good, all)
     bad.diff(ambiguous).take(sample).foreach { id =>
-      checkNative(s"select ${expr.sql} as r from ${set.name}_1 where id = $id", all: _*)
+      checkNativeFails(s"select ${expr.sql} as r from ${set.name}_1 where id = $id", "", all: _*)
     }
   }
 
@@ -297,12 +297,11 @@ class IntegerArithmeticSuite extends NativeEngineTestBase {
   }
 
   for (kind <- kinds; function <- Seq("try_abs", "try_negative")) {
-    test(s"$function trên ${kind.name} quay về Spark, chế độ TRY") {
+    test(s"$function trên ${kind.name} chạy bằng Rust, chế độ TRY") {
       withEachAnsiMode {
         Seq(false, true).foreach { notNull =>
           val set = single(kind, notNull)
-          checkFallback(s"select id, $function(a) as r from ${set.name}",
-            FallbackReason.EVAL_MODE)
+          checkNative(s"select id, $function(a) as r from ${set.name}")
         }
       }
     }
@@ -512,9 +511,9 @@ class IntegerArithmeticSuite extends NativeEngineTestBase {
 
   Seq("x + y", "x - y", "x * y", "x / y", "x div y", "x % y", "pmod(x, y)", "- x", "abs(x)")
     .foreach { expr =>
-      test(s"phép $expr trên decimal quay về Spark, ANSI và LEGACY") {
+      test(s"phép $expr trên decimal chạy bằng Rust, ANSI và LEGACY") {
         withEachAnsiMode {
-          checkFallback(s"select id, $expr as r from decimals", FallbackReason.EXPRESSION)
+          checkNative(s"select id, $expr as r from decimals")
         }
       }
     }

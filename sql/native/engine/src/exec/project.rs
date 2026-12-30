@@ -26,13 +26,15 @@ use datafusion_physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Plan
 
 use super::{batch_with_rows, plan_properties, UnaryStream};
 use crate::error::{EngineError, Result};
-use crate::expr::{evaluate_prefix, ExprRef};
+use crate::expr::{evaluate_prefix, ExprRef, Positions};
 
 /// Mỗi biểu thức cho ra một cột đầu ra.
 #[derive(Debug)]
 pub struct ProjectExec {
     input: Arc<dyn ExecutionPlan>,
     expressions: Vec<ExprRef>,
+    /// Chỉ có khi biểu thức cần vị trí dòng trong partition.
+    positions: Option<Positions>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -63,9 +65,16 @@ impl ProjectExec {
         Ok(Self {
             input,
             expressions,
+            positions: None,
             properties: plan_properties(schema),
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Biểu thức được dựng trên schema của `positions` thay cho schema của toán tử con.
+    pub(crate) fn with_positions(mut self, positions: Positions) -> Self {
+        self.positions = Some(positions);
+        self
     }
 }
 
@@ -106,11 +115,11 @@ impl ExecutionPlan for ProjectExec {
         mut children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         match (children.pop(), children.is_empty()) {
-            (Some(input), true) => Ok(Arc::new(Self::new(
-                input,
-                self.expressions.clone(),
-                self.schema(),
-            )?)),
+            (Some(input), true) => {
+                let mut plan = Self::new(input, self.expressions.clone(), self.schema())?;
+                plan.positions = self.positions.as_ref().map(Positions::restart);
+                Ok(Arc::new(plan))
+            }
             _ => Err(EngineError::internal("ProjectExec cần đúng một toán tử con").into()),
         }
     }
@@ -125,8 +134,17 @@ impl ExecutionPlan for ProjectExec {
         let schema = self.schema();
         let output_schema = Arc::clone(&schema);
         let expressions = self.expressions.clone();
+        let positions = self.positions.as_ref().map(Positions::restart);
         let apply = move |batch: &RecordBatch| {
-            evaluate_prefix(batch, |rows| project(&expressions, &schema, rows))
+            let evaluate = |rows: &RecordBatch| project(&expressions, &schema, rows);
+            let Some(positions) = &positions else {
+                return evaluate_prefix(batch, evaluate);
+            };
+            let result = evaluate_prefix(&positions.attach(batch)?, evaluate);
+            if matches!(result, Err(EngineError::BatchTooLarge)) {
+                positions.rewind(batch.num_rows());
+            }
+            result
         };
         Ok(Box::pin(UnaryStream::new(
             output_schema,
@@ -186,6 +204,7 @@ mod tests {
         let context = CompileContext {
             input: &schema,
             time_zone: "UTC",
+            zone: None,
         };
         compile(&expression, &context).unwrap()
     }

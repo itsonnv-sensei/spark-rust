@@ -49,9 +49,10 @@ class NativeEngineTestBaseSuite extends NativeEngineTestBase {
   }
 
   test("lỗi trong task giữ đủ điều kiện lỗi và vị trí trong câu truy vấn") {
-    // Hàm rand khiến câu truy vấn luôn do Spark chạy.
+    // Hàm chỉ Spark tính được khiến cả câu truy vấn do Spark chạy.
+    registerSparkOnly()
     val e = intercept[TestFailedException] {
-      checkNative("select 10 / (id - 1), rand(1) from range(3)",
+      checkNative("select 10 / (id - 1), spark_only(cast(id as string)) from range(3)",
         "spark.sql.ansi.enabled" -> "true")
     }
     // Hai lần chạy cho cùng một lỗi, nên chỉ còn thiếu toán tử Rust.

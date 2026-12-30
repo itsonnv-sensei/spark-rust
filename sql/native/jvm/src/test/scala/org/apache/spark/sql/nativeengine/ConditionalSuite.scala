@@ -310,15 +310,15 @@ class ConditionalSuite extends NativeEngineTestBase {
       checkNative(s"select id from $table where a not in ${lists(2)}")
     }
 
-    test(s"IN có phần tử không phải hằng số trên ${kind.name} quay về Spark") {
-      checkFallback(s"select id, a in (b, ${short.head}) as r from pairs_${kind.name}",
-        FallbackReason.EXPRESSION)
+    test(s"IN có phần tử không phải hằng số trên ${kind.name} chạy bằng Rust") {
+      checkNative(s"select id, a in (b, ${short.head}) as r, a not in (b, null) as n " +
+        s"from pairs_${kind.name}")
     }
   }
 
-  test("IN có phần tử không phải hằng số trong Filter quay về Spark") {
-    checkFallback("select * from pairs_int where a in (b, 1)", FallbackReason.EXPRESSION)
-    checkFallback("select * from pairs_string where a not in (b, 'a')", FallbackReason.EXPRESSION)
+  test("IN có phần tử không phải hằng số trong Filter chạy bằng Rust") {
+    checkNative("select * from pairs_int where a in (b, 1)")
+    checkNative("select * from pairs_string where a not in (b, 'a')")
   }
 
   // 4. IS NULL và IS NOT NULL. Trường hợp biểu thức có thể lỗi nằm ở mục 6.
@@ -594,33 +594,32 @@ class ConditionalSuite extends NativeEngineTestBase {
     }
   }
 
-  // 11. Kiểu và collation chưa hỗ trợ.
+  // 11. DECIMAL, collation và kiểu lồng nhau.
 
-  private def checkAllFallback(
-      table: String, exprs: Seq[String], reason: FallbackReason.Value): Unit =
-    exprs.foreach(e => checkFallback(s"select id, $e as r from $table", reason))
-
-  test("DECIMAL trong so sánh, COALESCE, CASE, IS NULL quay về Spark") {
-    checkAllFallback("decimals", Seq("x = y", "x <=> y", "x < y", "x >= y", "coalesce(x, y)",
-      "case when id > 1 then x else y end", "x is null", "x is not null"),
-      FallbackReason.EXPRESSION)
+  test("DECIMAL trong so sánh, COALESCE, CASE, IS NULL chạy bằng Rust") {
+    Seq("x = y", "x <=> y", "x < y", "x >= y", "coalesce(x, y)",
+      "case when id > 1 then x else y end", "x is null", "x is not null").foreach { expr =>
+      checkNative(s"select id, $expr as r from decimals")
+    }
     Seq("x > y", "x is null").foreach { condition =>
-      checkFallback(s"select * from decimals where $condition", FallbackReason.EXPRESSION)
+      checkNative(s"select * from decimals where $condition")
     }
   }
 
-  test("chuỗi collation khác nhị phân quay về Spark") {
-    checkAllFallback("collated", Seq("s = t", "s <=> t", "s < t", "s in ('a', 'B')",
-      "coalesce(s, t)", "case when id > 1 then s else t end", "s is null"),
-      FallbackReason.COLLATION)
-    checkFallback("select * from collated where s = t", FallbackReason.COLLATION)
+  test("chuỗi collation khác nhị phân chạy bằng Rust") {
+    Seq("s = t", "s <=> t", "s < t", "s in ('a', 'B')", "coalesce(s, t)",
+      "case when id > 1 then s else t end", "s is null").foreach { expr =>
+      checkNative(s"select id, $expr as r from collated")
+    }
+    checkNative("select * from collated where s = t")
   }
 
-  test("ARRAY và STRUCT trong so sánh quay về Spark") {
-    checkAllFallback("nested",
-      Seq("c = d", "c <=> d", "c < d", "e = f", "e <=> f", "e >= f"), FallbackReason.DATA_TYPE)
+  test("ARRAY và STRUCT trong so sánh chạy bằng Rust") {
+    Seq("c = d", "c <=> d", "c < d", "e = f", "e <=> f", "e >= f").foreach { expr =>
+      checkNative(s"select id, $expr as r from nested")
+    }
     Seq("c = d", "e < f").foreach { condition =>
-      checkFallback(s"select * from nested where $condition", FallbackReason.DATA_TYPE)
+      checkNative(s"select * from nested where $condition")
     }
   }
 }

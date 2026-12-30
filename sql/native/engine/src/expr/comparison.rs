@@ -18,12 +18,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Datum, RecordBatch, Scalar};
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::kernels::cmp;
 use arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Date32Type, Float32Type, Float64Type, Int16Type, Int32Type,
-    Int64Type, Int8Type, TimeUnit, TimestampMicrosecondType,
+    ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Float32Type, Float64Type, Int16Type,
+    Int32Type, Int64Type, Int8Type, TimeUnit, TimestampMicrosecondType,
 };
 
 use super::logic::{typed_child, validity};
@@ -32,7 +32,7 @@ use crate::error::{EngineError, Result};
 use crate::proto;
 use crate::proto::comparison::Op;
 use crate::proto::literal::Value;
-use crate::types::literal_array;
+use crate::types::{is_nested, literal_array};
 
 fn check_comparable(data_type: &DataType) -> Result<()> {
     match data_type {
@@ -45,6 +45,7 @@ fn check_comparable(data_type: &DataType) -> Result<()> {
         | DataType::Float64
         | DataType::Binary
         | DataType::Date32
+        | DataType::Decimal128(_, _)
         | DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(()),
         other => Err(EngineError::internal(format!(
             "không so sánh được kiểu {other}"
@@ -78,6 +79,10 @@ pub(super) fn compare(expr: &proto::Comparison, context: &CompileContext) -> Res
         return Err(EngineError::internal("phép so sánh rỗng"));
     }
     let left = compile_child(expr.left.as_deref(), context)?;
+    if is_nested(left.data_type()) {
+        let right = typed_child(expr.right.as_deref(), left.data_type(), context)?;
+        return super::nested_compare::comparison(op, left, right);
+    }
     check_comparable(left.data_type())?;
     let right = typed_child(expr.right.as_deref(), left.data_type(), context)?;
     Ok(Arc::new(ComparisonExpr::new(op, left, right)))
@@ -93,6 +98,18 @@ impl SparkExpr for ComparisonExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
+        let is_float = self.left.data_type().is_floating();
+        let single = |expr: &ExprRef| {
+            let value = expr.single_value().filter(|v| v.is_valid(0));
+            value.map(|v| Scalar::new(Arc::clone(v)))
+        };
+        // So với hằng số thì không cần nhân hằng ra đủ số dòng
+        if !is_float && self.left.single_value().is_none() {
+            if let Some(right) = single(&self.right) {
+                let left = self.left.evaluate(batch)?;
+                return Ok(Arc::new(compare_arrow(self.op, &left, &right)?));
+            }
+        }
         let left = self.left.evaluate(batch)?;
         let right = if self.op == Op::EqualNullSafe {
             self.right.evaluate(batch)?
@@ -103,18 +120,22 @@ impl SparkExpr for ComparisonExpr {
         let result = match left.data_type() {
             DataType::Float32 => compare_floats::<Float32Type>(self.op, &left, &right)?,
             DataType::Float64 => compare_floats::<Float64Type>(self.op, &left, &right)?,
-            _ => match self.op {
-                Op::Equal => cmp::eq(&left, &right)?,
-                Op::EqualNullSafe => cmp::not_distinct(&left, &right)?,
-                Op::LessThan => cmp::lt(&left, &right)?,
-                Op::LessThanOrEqual => cmp::lt_eq(&left, &right)?,
-                Op::GreaterThan => cmp::gt(&left, &right)?,
-                Op::GreaterThanOrEqual => cmp::gt_eq(&left, &right)?,
-                Op::Unspecified => return Err(EngineError::internal("phép so sánh rỗng")),
-            },
+            _ => compare_arrow(self.op, &left, &right)?,
         };
         Ok(Arc::new(result))
     }
+}
+
+fn compare_arrow(op: Op, left: &dyn Datum, right: &dyn Datum) -> Result<BooleanArray> {
+    Ok(match op {
+        Op::Equal => cmp::eq(left, right)?,
+        Op::EqualNullSafe => cmp::not_distinct(left, right)?,
+        Op::LessThan => cmp::lt(left, right)?,
+        Op::LessThanOrEqual => cmp::lt_eq(left, right)?,
+        Op::GreaterThan => cmp::gt(left, right)?,
+        Op::GreaterThanOrEqual => cmp::gt_eq(left, right)?,
+        Op::Unspecified => return Err(EngineError::internal("phép so sánh rỗng")),
+    })
 }
 
 // NaN bằng NaN và lớn hơn mọi số, còn hai dấu của số 0 bằng nhau sẵn theo IEEE.
@@ -168,6 +189,8 @@ enum Members {
     /// Đã sắp xếp. Số thực lưu bằng bit đã chuẩn hoá.
     Numbers(Vec<i64>),
     Bytes(HashSet<Vec<u8>>),
+    /// Giá trị không scale của DECIMAL, đã sắp xếp.
+    Decimals(Vec<i128>),
 }
 
 /// Khoá để hai số bằng nhau theo Spark có cùng bit.
@@ -199,12 +222,17 @@ impl InExpr {
         }
         let mut numbers = Vec::new();
         let mut bytes = HashSet::new();
+        let mut decimals = Vec::new();
+        let is_decimal = matches!(data_type, DataType::Decimal128(_, _));
         let mut has_null = false;
         for literal in list {
-            // Chỉ để kiểm tra hằng số khớp kiểu.
-            literal_array(literal, data_type, 1)?;
+            // Kiểm tra hằng số khớp kiểu, DECIMAL còn lấy giá trị từ mảng này.
+            let array = literal_array(literal, data_type, 1)?;
             match &literal.value {
                 None => has_null = true,
+                Some(_) if is_decimal => {
+                    decimals.push(array.as_primitive::<Decimal128Type>().value(0));
+                }
                 Some(Value::Boolean(v)) => numbers.push(i64::from(*v)),
                 Some(Value::Integral(v)) => numbers.push(*v),
                 Some(Value::Float(v)) => numbers.push(float_key((*v).into())),
@@ -212,10 +240,17 @@ impl InExpr {
                 Some(Value::Bytes(v)) => {
                     bytes.insert(v.clone());
                 }
+                Some(Value::Items(_)) => {
+                    return Err(EngineError::internal("IN không nhận kiểu lồng nhau"));
+                }
             }
         }
         let members = if data_type == &DataType::Binary {
             Members::Bytes(bytes)
+        } else if is_decimal {
+            decimals.sort_unstable();
+            decimals.dedup();
+            Members::Decimals(decimals)
         } else {
             numbers.sort_unstable();
             numbers.dedup();
@@ -233,6 +268,9 @@ impl InExpr {
 
 pub(super) fn in_list(expr: &proto::In, context: &CompileContext) -> Result<ExprRef> {
     let value = compile_child(expr.value.as_deref(), context)?;
+    if is_nested(value.data_type()) {
+        return super::nested_compare::in_list(value, &expr.list);
+    }
     Ok(Arc::new(InExpr::new(value, &expr.list)?))
 }
 
@@ -262,6 +300,12 @@ impl SparkExpr for InExpr {
             (Members::Bytes(set), DataType::Binary) => {
                 let array = value.as_binary::<i32>();
                 BooleanBuffer::collect_bool(array.len(), |i| set.contains(array.value(i)))
+            }
+            (Members::Decimals(list), DataType::Decimal128(_, _)) => {
+                let values = value.as_primitive::<Decimal128Type>().values();
+                BooleanBuffer::collect_bool(values.len(), |i| {
+                    list.binary_search(&values[i]).is_ok()
+                })
             }
             (Members::Numbers(list), DataType::Boolean) => {
                 let array = value.as_boolean();
@@ -312,8 +356,8 @@ mod tests {
     use std::cmp::Ordering::{self, Equal, Greater, Less};
 
     use arrow::array::{
-        BinaryArray, Date32Array, Float32Array, Float64Array, Int64Array, Int8Array,
-        TimestampMicrosecondArray,
+        BinaryArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int64Array,
+        Int8Array, TimestampMicrosecondArray,
     };
 
     use super::super::logic::testing::*;
@@ -547,14 +591,33 @@ mod tests {
     }
 
     #[test]
+    fn so_sanh_va_in_voi_decimal() {
+        let decimal = |values: Vec<Option<i128>>| -> ArrayRef {
+            let array = Decimal128Array::from(values);
+            Arc::new(array.with_precision_and_scale(38, 18).unwrap())
+        };
+        let max = 10i128.pow(38) - 1;
+        check(
+            decimal(vec![Some(-max), Some(0), Some(max)]),
+            decimal(vec![Some(max), Some(0), Some(-max)]),
+            &[Less, Equal, Greater],
+        );
+        let column = decimal(vec![Some(-1), Some(max), Some(2), None]);
+        let bytes = |v: i128| Some(Value::Bytes(v.to_be_bytes().to_vec()));
+        let list = [bytes(max), bytes(-1), bytes(-1)];
+        check_in(Arc::clone(&column), &list, &[T, T, F, N]);
+        check_in(column, &[bytes(2), None], &[N, N, T, N]);
+    }
+
+    #[test]
     fn danh_sach_in_rong_hoac_sai_kieu_bi_tu_choi() {
         let value = || col(0, DataType::Int8);
         assert!(InExpr::new(value(), &[]).is_err());
         for wrong in [Value::Integral(300), Value::Double(1.0)] {
             assert!(InExpr::new(value(), &literals(&[Some(wrong)])).is_err());
         }
-        let decimal = col(0, DataType::Decimal128(5, 2));
-        assert!(InExpr::new(decimal, &literals(&[None])).is_err());
+        let unsupported = col(0, DataType::Utf8);
+        assert!(InExpr::new(unsupported, &literals(&[None])).is_err());
     }
 
     #[test]
@@ -567,5 +630,45 @@ mod tests {
             right: Some(Box::new(long)),
         };
         with_context(|context| assert!(compare(&expr, context).is_err()));
+    }
+
+    #[test]
+    fn so_voi_hang_so_giong_so_voi_cot() {
+        let bytes = |v: &str| Some(Value::Bytes(v.as_bytes().to_vec()));
+        let text = [Some("a"), None, Some("b"), Some(""), Some("bb")];
+        let text: ArrayRef = Arc::new(BinaryArray::from_iter(text.map(|v| v.map(str::as_bytes))));
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![Some(-1), None, Some(7), Some(9)]));
+        let doubles = vec![Some(f64::NAN), None, Some(-0.0), Some(1.5)];
+        let doubles: ArrayRef = Arc::new(Float64Array::from(doubles));
+        let cases = [
+            (&text, vec![bytes("b"), bytes(""), None]),
+            (&numbers, vec![Some(Value::Integral(7)), None]),
+            (
+                &doubles,
+                vec![
+                    Some(Value::Double(0.0)),
+                    Some(Value::Double(f64::NAN)),
+                    None,
+                ],
+            ),
+        ];
+        for (column, values) in cases {
+            let data_type = column.data_type();
+            for value in values {
+                let value = proto::Literal { value };
+                let repeated = literal_array(&value, data_type, column.len()).unwrap();
+                let input = batch(vec![Arc::clone(column), repeated]);
+                let constant = || super::super::literal(&value, data_type.clone()).unwrap();
+                let (left, right) = (|| col(0, data_type.clone()), || col(1, data_type.clone()));
+                for op in OPS {
+                    let expected = run(&ComparisonExpr::new(op, left(), right()), &input);
+                    let actual = run(&ComparisonExpr::new(op, left(), constant()), &input);
+                    assert_eq!(actual, expected, "{op:?} {value:?}");
+                    let expected = run(&ComparisonExpr::new(op, right(), left()), &input);
+                    let actual = run(&ComparisonExpr::new(op, constant(), left()), &input);
+                    assert_eq!(actual, expected, "đảo vế {op:?} {value:?}");
+                }
+            }
+        }
     }
 }

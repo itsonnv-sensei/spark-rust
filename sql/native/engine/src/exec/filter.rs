@@ -216,6 +216,7 @@ mod tests {
         let context = CompileContext {
             input: &schema,
             time_zone: "UTC",
+            zone: None,
         };
         let condition = compile(&expression, &context).unwrap();
         let input = source(

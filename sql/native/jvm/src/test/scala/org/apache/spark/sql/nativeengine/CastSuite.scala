@@ -245,7 +245,9 @@ class CastSuite extends NativeEngineTestBase {
       }
     }.map(_.toLong)
     checkNative(s"select id, $select from $from${excluding(bad)}", confs: _*)
-    bad.foreach(id => checkNative(s"select $select from $from where id = $id", confs: _*))
+    bad.foreach { id =>
+      checkNativeFails(s"select $select from $from where id = $id", "", confs: _*)
+    }
   }
 
   // Ma trận mọi cặp kiểu chạy bằng Rust.
@@ -276,7 +278,8 @@ class CastSuite extends NativeEngineTestBase {
         checkNative(s"select id, cast(a as $target) as r from $view${excluding(bad)}",
           ansi(true))
         sample(source, bad).foreach { id =>
-          checkNative(s"select cast(a as $target) as r from $view where id = $id", ansi(true))
+          checkNativeFails(s"select cast(a as $target) as r from $view where id = $id",
+            "CAST_OVERFLOW", ansi(true))
         }
       }
     }
@@ -337,25 +340,15 @@ class CastSuite extends NativeEngineTestBase {
 
   stringCasts.zipWithIndex.foreach { case ((column, target), i) =>
     val (mode, function, conf) = modes(i % modes.size)
-    test(s"STRING sang $target quay về Spark, chế độ $mode") {
-      checkFallback(s"select $function($column as $target) as r from other",
-        FallbackReason.CAST, conf)
+    test(s"STRING sang $target chạy bằng Rust, chế độ $mode") {
+      checkNative(s"select $function($column as $target) as r from other", conf)
     }
   }
 
   // Cột nguồn, kiểu đích, một chế độ mà Spark cho phép.
   private val sparkCasts: Seq[(String, String, String)] = Seq(
     ("dt", "boolean", "LEGACY"), ("dt", "int", "LEGACY"), ("dt", "double", "LEGACY"),
-    ("dt", "decimal(10,2)", "LEGACY"), ("ts", "string", "LEGACY"), ("ts", "string", "ANSI"),
-    ("ts", "date", "TRY"), ("ts", "bigint", "ANSI"), ("ts", "tinyint", "LEGACY"),
-    ("ts", "double", "TRY"), ("ts", "boolean", "LEGACY"), ("ntz", "string", "TRY"),
-    ("ntz", "date", "ANSI"), ("i", "timestamp", "ANSI"), ("l", "timestamp", "TRY"),
-    ("d", "timestamp", "LEGACY"), ("b", "timestamp", "LEGACY"), ("dt", "timestamp", "LEGACY"),
-    ("dt", "timestamp", "TRY"), ("dt", "timestamp_ntz", "ANSI"), ("bin", "string", "LEGACY"),
-    ("bin", "string", "ANSI"), ("i", "binary", "LEGACY"), ("i", "decimal(20,2)", "ANSI"),
-    ("b", "decimal(10,0)", "LEGACY"), ("d", "decimal(38,10)", "TRY"), ("dec", "int", "ANSI"),
-    ("dec", "double", "LEGACY"), ("dec", "boolean", "LEGACY"), ("dec", "string", "TRY"),
-    ("dec", "decimal(20,4)", "ANSI"))
+    ("dt", "decimal(10,2)", "LEGACY"), ("ts", "boolean", "LEGACY"), ("i", "binary", "LEGACY"))
 
   sparkCasts.foreach { case (column, target, mode) =>
     test(s"$column sang $target quay về Spark, chế độ $mode") {
@@ -364,6 +357,23 @@ class CastSuite extends NativeEngineTestBase {
         FallbackReason.CAST, conf)
     }
   }
+
+  Seq(("bin", "string", "LEGACY"), ("bin", "string", "ANSI"), ("i", "decimal(20,2)", "ANSI"),
+    ("b", "decimal(10,0)", "LEGACY"),
+    ("d", "decimal(38,10)", "TRY"), ("dec", "int", "ANSI"), ("dec", "double", "LEGACY"),
+    ("dec", "boolean", "LEGACY"), ("dec", "string", "TRY"), ("dec", "decimal(20,4)", "ANSI"),
+    ("ts", "string", "LEGACY"), ("ts", "string", "ANSI"), ("ts", "date", "TRY"),
+    ("ts", "bigint", "ANSI"), ("ts", "tinyint", "LEGACY"), ("ts", "double", "TRY"),
+    ("ntz", "string", "TRY"), ("ntz", "date", "ANSI"), ("i", "timestamp", "ANSI"),
+    ("l", "timestamp", "TRY"), ("d", "timestamp", "LEGACY"), ("b", "timestamp", "LEGACY"),
+    ("dt", "timestamp", "LEGACY"), ("dt", "timestamp", "TRY"), ("dt", "timestamp_ntz", "ANSI"),
+    ("dec", "timestamp", "LEGACY"))
+    .foreach { case (column, target, mode) =>
+      test(s"$column sang $target chạy bằng Rust, chế độ $mode") {
+        val (_, function, conf) = modes.find(_._1 == mode).get
+        checkNative(s"select $function($column as $target) as r from other", conf)
+      }
+    }
 
   test("CHAR và VARCHAR mặc định được coi là STRING") {
     withEachAnsiMode {
@@ -380,13 +390,14 @@ class CastSuite extends NativeEngineTestBase {
     }
   }
 
-  test("sang STRING có collation khác nhị phân thì quay về Spark") {
-    Seq("i" -> "utf8_lcase", "b" -> "unicode", "dt" -> "utf8_lcase").foreach {
-      case (column, collation) =>
-        checkFallback(s"select cast($column as string collate $collation) as r from other",
-          FallbackReason.COLLATION)
+  test("sang STRING có collation LCASE, RTRIM chạy bằng Rust, ICU thì không") {
+    Seq("i", "b", "dt").foreach { column =>
+      Seq("utf8_binary", "utf8_lcase", "utf8_binary_rtrim", "utf8_lcase_rtrim").foreach { c =>
+        checkNative(s"select cast($column as string collate $c) as r from other")
+      }
+      checkFallback(s"select cast($column as string collate unicode) as r from other",
+        FallbackReason.COLLATION)
     }
-    checkNative("select cast(i as string collate utf8_binary) as r from other")
   }
 
   // CAST lồng trong biểu thức.

@@ -23,10 +23,25 @@ mod arithmetic;
 mod cast;
 mod comparison;
 mod conditional;
+mod decimal;
+mod decimal_cast;
+mod function;
+mod hll_result;
+mod hll_tables;
+mod host_call;
+pub mod keys;
+mod lambda;
 mod logic;
+pub mod nested_compare;
+mod position;
+mod string_cast;
+mod string_time;
+mod time_zone;
+mod timestamp_cast;
+pub(crate) mod variant;
 
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{new_null_array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use arrow::buffer::BooleanBuffer;
@@ -35,7 +50,15 @@ use arrow::datatypes::{DataType, SchemaRef};
 
 use crate::error::{EngineError, Result, RowError};
 use crate::proto;
-use crate::types::{literal_array, to_arrow_type};
+use crate::types::{is_nested, literal_array, repeat, to_arrow_type};
+
+pub(crate) use function::java_text;
+pub(crate) use function::{add_interval, add_months, json_tuple, JsonLines};
+pub(crate) use function::{Collation, CsvRows, DateTimePattern, JsonRows};
+pub(crate) use position::XorShift;
+pub(crate) use position::{uses_position, Positions};
+pub(crate) use string_cast::{java_decimal, java_parse_double, java_parse_float};
+pub(crate) use time_zone::TimeZone;
 
 /// Một biểu thức đã sẵn sàng để tính.
 pub trait SparkExpr: Debug + Send + Sync {
@@ -46,6 +69,16 @@ pub trait SparkExpr: Debug + Send + Sync {
 
     /// Trả về mảng có đúng `batch.num_rows()` phần tử. Khi nhiều dòng lỗi, được báo dòng bất kỳ.
     fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef>;
+
+    /// Mảng một dòng khi biểu thức là hằng ARRAY, MAP hoặc STRUCT.
+    fn constant(&self) -> Option<&ArrayRef> {
+        None
+    }
+
+    /// Mảng một dòng khi biểu thức là hằng số bất kỳ, để khỏi nhân ra đủ số dòng.
+    fn single_value(&self) -> Option<&ArrayRef> {
+        self.constant()
+    }
 }
 
 pub type ExprRef = Arc<dyn SparkExpr>;
@@ -54,6 +87,8 @@ pub type ExprRef = Arc<dyn SparkExpr>;
 pub struct CompileContext<'a> {
     pub input: &'a SchemaRef,
     pub time_zone: &'a str,
+    /// Quy tắc đổi giờ của múi giờ trên, chỉ có khi kế hoạch cần.
+    pub(crate) zone: Option<&'a Arc<TimeZone>>,
 }
 
 /// Dựng biểu thức từ protobuf.
@@ -77,6 +112,12 @@ pub fn compile(expr: &proto::Expression, context: &CompileContext) -> Result<Exp
         Kind::Coalesce(e) => conditional::coalesce(data_type, e, context),
         Kind::CaseWhen(e) => conditional::case_when(data_type, e, context),
         Kind::Cast(e) => cast::cast(expr.id, data_type, e, context),
+        Kind::ScalarFunction(e) => function::compile(expr.id, data_type, e, context),
+        Kind::HigherOrder(e) => lambda::compile(data_type, e, context),
+        Kind::BufferResult(e) => compile_child(e.buffer.as_deref(), context)
+            .and_then(|buffer| crate::exec::buffer_result(data_type, e, buffer, context.time_zone)),
+        Kind::HllEstimate(e) => hll_result::hll_estimate(data_type, e, context),
+        Kind::HostCall(e) => host_call::host_call(expr.id, data_type, e, context),
     }?;
     if compiled.data_type() != &result_type {
         return Err(EngineError::internal(format!(
@@ -130,24 +171,33 @@ impl SparkExpr for ColumnExpr {
     }
 }
 
+/// Byte tối đa của mảng hằng số được giữ lại cho batch sau.
+const LITERAL_CACHE_BYTES: usize = 1 << 20;
+
 #[derive(Debug)]
 struct LiteralExpr {
     literal: proto::Literal,
-    data_type: DataType,
+    row: ArrayRef,
+    /// Mảng dài nhất đã dựng, batch sau chỉ cần cắt ra.
+    repeated: Mutex<ArrayRef>,
 }
 
 fn literal(literal: &proto::Literal, data_type: DataType) -> Result<ExprRef> {
     // Kiểm tra ngay lúc dựng để lỗi kế hoạch không lộ ra giữa chừng.
-    literal_array(literal, &data_type, 1)?;
+    let row = literal_array(literal, &data_type, 1)?;
+    if is_nested(&data_type) {
+        return Ok(Arc::new(NestedLiteralExpr { row }));
+    }
     Ok(Arc::new(LiteralExpr {
         literal: literal.clone(),
-        data_type,
+        repeated: Mutex::new(Arc::clone(&row)),
+        row,
     }))
 }
 
 impl SparkExpr for LiteralExpr {
     fn data_type(&self) -> &DataType {
-        &self.data_type
+        self.row.data_type()
     }
 
     fn can_raise(&self) -> bool {
@@ -155,14 +205,52 @@ impl SparkExpr for LiteralExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
-        literal_array(&self.literal, &self.data_type, batch.num_rows())
+        let rows = batch.num_rows();
+        // Khoá chỉ hỏng khi luồng khác panic, mảng bên trong vẫn nguyên vẹn
+        let mut repeated = self.repeated.lock().unwrap_or_else(|e| e.into_inner());
+        if repeated.len() < rows {
+            let array = literal_array(&self.literal, self.data_type(), rows)?;
+            if array.get_buffer_memory_size() > LITERAL_CACHE_BYTES {
+                return Ok(array);
+            }
+            *repeated = array;
+        }
+        Ok(repeated.slice(0, rows))
+    }
+
+    fn single_value(&self) -> Option<&ArrayRef> {
+        Some(&self.row)
+    }
+}
+
+/// Hằng lồng nhau được dựng một lần rồi lặp lại cho từng batch.
+#[derive(Debug)]
+struct NestedLiteralExpr {
+    row: ArrayRef,
+}
+
+impl SparkExpr for NestedLiteralExpr {
+    fn data_type(&self) -> &DataType {
+        self.row.data_type()
+    }
+
+    fn can_raise(&self) -> bool {
+        false
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
+        repeat(&self.row, batch.num_rows())
+    }
+
+    fn constant(&self) -> Option<&ArrayRef> {
+        Some(&self.row)
     }
 }
 
 /// Tính `expr` chỉ ở những dòng Spark cũng tính, các dòng còn lại nhận null.
 ///
-/// Biểu thức không thể báo lỗi thì tính cả batch, vì tính thừa không làm sai kết quả. Khi đó giá
-/// trị ở dòng không cần có thể khác null, nên người gọi phải tự bỏ qua các dòng này.
+/// Biểu thức không thể báo lỗi thì tính cả batch. Giá trị ở dòng không cần có thể khác
+/// null, người gọi phải bỏ qua.
 pub fn evaluate_where(
     expr: &dyn SparkExpr,
     batch: &RecordBatch,
@@ -220,6 +308,11 @@ pub fn evaluate_prefix<T>(
             Ok(value) => {
                 // Tính riêng dòng lỗi để lấy lỗi đầu tiên theo thứ tự biểu thức.
                 return match evaluate(&batch.slice(failed, 1)) {
+                    // Đổi về vị trí trong cả batch.
+                    Err(EngineError::Row(e)) => Ok(Prefix {
+                        value,
+                        error: Some(EngineError::Row(RowError { row: failed, ..e })),
+                    }),
                     Err(error) => Ok(Prefix {
                         value,
                         error: Some(error),
@@ -323,7 +416,7 @@ mod tests {
         let input = batch(vec![Some(1), None, Some(-3), Some(4), Some(-5)]);
         let prefix = evaluate_prefix(&input, |b| FailOnNegative.evaluate(b)).unwrap();
         assert_eq!(prefix.value.len(), 2);
-        assert_eq!(prefix.error, Some(error_at(0, -3)));
+        assert_eq!(prefix.error, Some(error_at(2, -3)));
     }
 
     #[test]
@@ -352,6 +445,7 @@ mod tests {
         let context = CompileContext {
             input: &schema,
             time_zone: "UTC",
+            zone: None,
         };
         let result = compile(&expr, &context)
             .unwrap()
@@ -369,9 +463,28 @@ mod tests {
         let context = CompileContext {
             input: &schema,
             time_zone: "UTC",
+            zone: None,
         };
         assert!(column(0, DataType::Int32, &context).is_ok());
         assert!(column(0, DataType::Int64, &context).is_err());
         assert!(column(1, DataType::Int32, &context).is_err());
+    }
+
+    #[test]
+    fn hang_so_dung_lai_mang_cua_batch_truoc() {
+        let value = proto::Literal {
+            value: Some(Value::Integral(5)),
+        };
+        let expr = literal(&value, DataType::Int32).unwrap();
+        let input = |rows| {
+            let options = RecordBatchOptions::new().with_row_count(Some(rows));
+            let schema = Arc::new(Schema::empty());
+            RecordBatch::try_new_with_options(schema, vec![], &options).unwrap()
+        };
+        for rows in [3, 0, 8, 2, 8] {
+            let array = expr.evaluate(&input(rows)).unwrap();
+            assert_eq!(array.as_primitive::<Int32Type>().values(), &vec![5; rows]);
+        }
+        assert_eq!(expr.single_value().unwrap().len(), 1);
     }
 }

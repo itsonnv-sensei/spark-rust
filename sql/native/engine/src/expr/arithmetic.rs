@@ -14,6 +14,7 @@
 // limitations under the License.
 
 //! Số học trên số nguyên và số thực, theo `arithmetic.scala` và `MathUtils` của Spark.
+//! Phép trên DECIMAL được chuyển sang `decimal`.
 
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use arrow::datatypes::{
     Int64Type, Int8Type,
 };
 
-use super::{compile_child, evaluate_where, CompileContext, ExprRef, SparkExpr};
+use super::{compile_child, decimal, evaluate_where, CompileContext, ExprRef, SparkExpr};
 use crate::error::{EngineError, Result};
 use crate::proto;
 use crate::proto::binary_arithmetic::Op as BinaryOp;
@@ -245,6 +246,10 @@ fn is_float(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Float32 | DataType::Float64)
 }
 
+fn is_decimal(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Decimal128(_, _))
+}
+
 fn eval_mode(mode: i32) -> Result<EvalMode> {
     EvalMode::try_from(mode).map_err(EngineError::internal)
 }
@@ -278,6 +283,12 @@ pub(super) fn binary(
 ) -> Result<ExprRef> {
     let op = BinaryOp::try_from(expr.op).map_err(EngineError::internal)?;
     let mode = eval_mode(expr.mode)?;
+    let left = compile_child(expr.left.as_deref(), context)?;
+    let right = compile_child(expr.right.as_deref(), context)?;
+    // `div` trên DECIMAL trả về BIGINT nên phải xét cả kiểu của toán hạng.
+    if is_decimal(&data_type) || is_decimal(left.data_type()) {
+        return decimal::binary(id, data_type, op, mode, left, right);
+    }
     let numeric = is_integer(&data_type) || is_float(&data_type);
     let any_mode = mode != EvalMode::Unspecified;
     let no_try = matches!(mode, EvalMode::Legacy | EvalMode::Ansi);
@@ -296,8 +307,6 @@ pub(super) fn binary(
             "không hỗ trợ {op:?} kiểu {data_type} ở chế độ {mode:?}"
         )));
     }
-    let left = compile_child(expr.left.as_deref(), context)?;
-    let right = compile_child(expr.right.as_deref(), context)?;
     check_operand(&left, &data_type)?;
     check_operand(&right, &data_type)?;
     Ok(Arc::new(BinaryExpr {
@@ -409,6 +418,10 @@ pub(super) fn unary(
 ) -> Result<ExprRef> {
     let op = UnaryOp::try_from(expr.op).map_err(EngineError::internal)?;
     let mode = eval_mode(expr.mode)?;
+    let child = compile_child(expr.child.as_deref(), context)?;
+    if is_decimal(&data_type) {
+        return decimal::unary(data_type, op, mode, child);
+    }
     let supported = op != UnaryOp::Unspecified
         && matches!(mode, EvalMode::Legacy | EvalMode::Ansi)
         && (is_integer(&data_type) || is_float(&data_type));
@@ -417,7 +430,6 @@ pub(super) fn unary(
             "không hỗ trợ {op:?} kiểu {data_type} ở chế độ {mode:?}"
         )));
     }
-    let child = compile_child(expr.child.as_deref(), context)?;
     check_operand(&child, &data_type)?;
     Ok(Arc::new(UnaryExpr {
         id,
@@ -580,6 +592,7 @@ mod tests {
         let context = CompileContext {
             input: &schema,
             time_zone: "UTC",
+            zone: None,
         };
         (compile(expr, &context), batch)
     }

@@ -14,6 +14,8 @@
 // limitations under the License.
 
 //! CAST giữa BOOLEAN, số và từ BOOLEAN, số nguyên, DATE sang STRING, theo `Cast.scala` của Spark.
+//! Nguồn STRING được chuyển sang `string_cast` và `string_time`, cặp có DECIMAL sang
+//! `decimal_cast`.
 
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -28,7 +30,10 @@ use arrow::datatypes::{
     Int64Type, Int8Type,
 };
 
-use super::{compile_child, CompileContext, ExprRef, SparkExpr};
+use super::{
+    compile_child, decimal_cast, string_cast, string_time, timestamp_cast, CompileContext, ExprRef,
+    SparkExpr,
+};
 use crate::error::{EngineError, Result};
 use crate::proto;
 use crate::proto::EvalMode;
@@ -166,7 +171,34 @@ pub(super) fn cast(
 ) -> Result<ExprRef> {
     let mode = EvalMode::try_from(expr.mode).map_err(EngineError::internal)?;
     let child = compile_child(expr.child.as_deref(), context)?;
+    cast_child(id, data_type, mode, child, context.zone.cloned())
+}
+
+/// CAST của một biểu thức đã dựng, dùng cả cho phần tử của kiểu lồng nhau.
+pub(crate) fn cast_child(
+    id: u32,
+    data_type: DataType,
+    mode: EvalMode,
+    child: ExprRef,
+    zone: Option<std::sync::Arc<super::TimeZone>>,
+) -> Result<ExprRef> {
+    if crate::types::is_nested(child.data_type()) && crate::types::is_nested(&data_type) {
+        return super::function::cast_nested(id, data_type, mode, child, zone);
+    }
     let from = child.data_type();
+    if from == &DataType::Binary {
+        if matches!(data_type, DataType::Timestamp(..)) {
+            let lookup = crate::ffi::host::time_zone;
+            return string_time::cast(id, data_type, mode, child, zone, lookup);
+        }
+        return string_cast::cast(id, data_type, mode, child);
+    }
+    if matches!(from, DataType::Timestamp(..)) || matches!(data_type, DataType::Timestamp(..)) {
+        return timestamp_cast::cast(id, data_type, mode, child, zone);
+    }
+    if matches!(from, DataType::Decimal128(..)) || matches!(data_type, DataType::Decimal128(..)) {
+        return decimal_cast::cast(id, data_type, mode, child);
+    }
     let number = is_integer(&data_type) || is_float(&data_type);
     let scalar = number || data_type == DataType::Boolean;
     let supported = mode != EvalMode::Unspecified
@@ -252,7 +284,7 @@ fn to_boolean<S: ArrowPrimitiveType>(child: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// Ghi thẳng từng giá trị vào bộ đệm của mảng kết quả.
-fn strings<V>(
+pub(super) fn strings<V>(
     values: impl ExactSizeIterator<Item = Option<V>>,
     width: usize,
     write: impl Fn(&mut BinaryBuilder, V) -> io::Result<()>,
@@ -302,7 +334,7 @@ fn civil_date(days: i32) -> (i64, i64, i64) {
 }
 
 /// Giống mẫu `uuuu-MM-dd` của Java: năm ít nhất 4 chữ số, có dấu trừ khi âm, dấu cộng khi quá 9999.
-fn write_date(out: &mut BinaryBuilder, days: i32) -> io::Result<()> {
+pub(super) fn write_date(out: &mut impl Write, days: i32) -> io::Result<()> {
     let (year, month, day) = civil_date(days);
     let sign = match year {
         ..=-1 => "-",
@@ -402,6 +434,7 @@ mod tests {
         let context = CompileContext {
             input: &schema,
             time_zone: "UTC",
+            zone: None,
         };
         (cast(7, to.clone(), expr, &context), batch)
     }
@@ -812,7 +845,7 @@ mod tests {
             (Legacy, Date32, Int32),
             (Legacy, Date32, Boolean),
             (Legacy, Int32, Date32),
-            (Legacy, Binary, Int32),
+            (Legacy, Binary, Binary),
             (Legacy, Int32, Int32),
             (Legacy, Boolean, Boolean),
             (EvalMode::Unspecified, Int32, Float64),

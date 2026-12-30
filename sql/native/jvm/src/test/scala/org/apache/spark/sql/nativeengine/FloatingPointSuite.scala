@@ -144,8 +144,10 @@ class FloatingPointSuite extends NativeEngineTestBase {
     checkNative(good, all: _*)
     assertSucceeds(good, all: _*)
     // Lấy cách đều để có cả số chia 0.0 lẫn -0.0.
+    val condition = if (expr.contains("/")) "DIVIDE_BY_ZERO" else "REMAINDER_BY_ZERO"
     bad.indices.by(5).take(samples).foreach { i =>
-      checkNative(s"select $expr as r from ${table}_1 where id = ${bad(i)}", all: _*)
+      checkNativeFails(
+        s"select $expr as r from ${table}_1 where id = ${bad(i)}", condition, all: _*)
     }
   }
 
@@ -362,13 +364,13 @@ class FloatingPointSuite extends NativeEngineTestBase {
   }
 
   for (kind <- kinds; notNull <- Seq(false, true)) {
-    test(s"nanvl và isnan trên ${kind.name}${suffix(notNull)} quay về Spark") {
+    test(s"nanvl và isnan trên ${kind.name}${suffix(notNull)} chạy bằng Rust") {
       val table = s"pairs_${kind.name}${suffix(notNull)}"
       Seq(s"select id, nanvl(a, b) as r from $table",
         s"select id, isnan(a) as r from $table",
         s"select * from $table where isnan(a)",
         s"select * from $table where nanvl(a, b) > 0.0"
-      ).foreach(checkFallback(_, FallbackReason.EXPRESSION))
+      ).foreach(checkNative(_))
     }
   }
 

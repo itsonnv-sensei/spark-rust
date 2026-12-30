@@ -18,8 +18,9 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, RecordBatch};
+use arrow::array::{ArrayData, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
+use arrow::error::ArrowError;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
@@ -30,6 +31,7 @@ use datafusion_physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Plan
 use super::{batch_with_rows, plan_properties};
 use crate::error::{EngineError, Result};
 use crate::plan::InputReader;
+use crate::types::{relabel, relabel_array};
 
 /// Đọc một `InputReader` đúng một lần, trên chính luồng đang poll stream.
 pub struct InputExec {
@@ -46,10 +48,7 @@ impl InputExec {
         check_types(
             index,
             &schema,
-            actual.fields().iter().map(|field| match field.data_type() {
-                DataType::Utf8 => &DataType::Binary,
-                other => other,
-            }),
+            actual.fields().iter().map(|f| f.data_type()),
         )?;
         Ok(Self {
             index,
@@ -74,7 +73,8 @@ fn check_types<'a>(
         )));
     }
     for (position, (data_type, field)) in actual.zip(schema.fields()).enumerate() {
-        if data_type != field.data_type() {
+        // Đổi nhãn một mảng rỗng là đủ biết hai kiểu có cùng bố trí hay không.
+        if relabel(ArrayData::new_empty(data_type), field.data_type()).is_err() {
             return Err(EngineError::internal(format!(
                 "đầu vào {index}, cột {position} ({}) có kiểu {data_type} nhưng kế hoạch ghi {}",
                 field.name(),
@@ -85,18 +85,36 @@ fn check_types<'a>(
     Ok(())
 }
 
-/// Đổi nhãn Utf8 thành Binary mà không chép dữ liệu và không đọc nội dung chuỗi.
-fn relabel(column: &ArrayRef) -> ArrayRef {
-    match column.as_string_opt::<i32>() {
-        Some(strings) => Arc::new(BinaryArray::from(strings.clone())),
-        None => Arc::clone(column),
+/// Đổi nhãn từng cột về kiểu của engine mà không chép dữ liệu.
+fn convert(index: u32, schema: &SchemaRef, batch: &RecordBatch) -> Result<RecordBatch> {
+    if batch.num_columns() != schema.fields().len() {
+        return Err(EngineError::internal(format!(
+            "batch của đầu vào {index} có {} cột nhưng kế hoạch ghi {}",
+            batch.num_columns(),
+            schema.fields().len()
+        )));
     }
+    let columns = batch.columns().iter().zip(schema.fields());
+    let columns = columns
+        .map(|(column, field)| relabel_array(column, field.data_type()))
+        .collect::<Result<Vec<_>>>()?;
+    batch_with_rows(schema, columns, batch.num_rows())
 }
 
-fn convert(index: u32, schema: &SchemaRef, batch: &RecordBatch) -> Result<RecordBatch> {
-    let columns: Vec<ArrayRef> = batch.columns().iter().map(relabel).collect();
-    check_types(index, schema, columns.iter().map(|c| c.data_type()))?;
-    batch_with_rows(schema, columns, batch.num_rows())
+/// Batch kế tiếp của đầu vào `index`, None khi hết.
+pub(crate) fn next_input(
+    index: u32,
+    schema: &SchemaRef,
+    reader: &mut InputReader,
+) -> Option<Result<RecordBatch>> {
+    reader.next().map(|item| match item {
+        Ok(batch) => convert(index, schema, &batch),
+        Err(ArrowError::ExternalError(error)) => Err(EngineError::internal(error)),
+        Err(error) => Err(EngineError::Input {
+            index,
+            message: error.to_string(),
+        }),
+    })
 }
 
 impl fmt::Debug for InputExec {
@@ -158,13 +176,7 @@ impl ExecutionPlan for InputExec {
         let mut reader = Some(reader);
         let batches = std::iter::from_fn(move || {
             let timer = metrics.elapsed_compute().timer();
-            let item = reader.as_mut()?.next().map(|item| match item {
-                Ok(batch) => convert(index, &schema, &batch),
-                Err(error) => {
-                    log::debug!("đầu vào {index} báo lỗi: {error}");
-                    Err(EngineError::Input(index))
-                }
-            });
+            let item = next_input(index, &schema, reader.as_mut()?);
             timer.done();
             // Hết dữ liệu hoặc lỗi thì giải phóng reader và kết thúc stream.
             if !matches!(item, Some(Ok(_))) {
@@ -188,10 +200,10 @@ impl ExecutionPlan for InputExec {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Int32Array, RecordBatchIterator, RecordBatchOptions, StringArray};
+    use arrow::array::{ArrayRef, AsArray, Int32Array, RecordBatchIterator};
+    use arrow::array::{RecordBatchOptions, StringArray};
     use arrow::buffer::{Buffer, OffsetBuffer};
     use arrow::datatypes::{Field, Schema};
-    use arrow::error::ArrowError;
     use datafusion_physical_plan::metrics::MetricValue;
 
     use super::*;
@@ -271,7 +283,9 @@ mod tests {
         let reader = RecordBatchIterator::new(items, int_schema());
         let plan: Arc<dyn ExecutionPlan> =
             Arc::new(InputExec::new(5, Box::new(reader), int_schema()).unwrap());
-        assert_eq!(run(&plan), vec![Ok(batch), Err(EngineError::Input(5))]);
+        let message = ArrowError::ComputeError("hỏng".to_string()).to_string();
+        let error = EngineError::Input { index: 5, message };
+        assert_eq!(run(&plan), vec![Ok(batch), Err(error)]);
         // Lần chạy thứ hai phải bị từ chối.
         assert!(plan.execute(0, Arc::new(TaskContext::default())).is_err());
     }

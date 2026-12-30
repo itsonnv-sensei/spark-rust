@@ -25,10 +25,10 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use arrow::array::{
-    Array, ArrayData, MutableArrayData, RecordBatch, RecordBatchOptions, RecordBatchReader,
-    StructArray,
+    Array, ArrayData, ArrayRef, MutableArrayData, RecordBatch, RecordBatchOptions,
+    RecordBatchReader, StructArray,
 };
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::ffi::{from_ffi_and_data_type, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
@@ -36,13 +36,19 @@ use datafusion_execution::config::SessionConfig;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_plan::ExecutionPlan;
 use futures::StreamExt;
+use prost::Message;
 use tokio::runtime::{Builder, Runtime};
 
 use super::catch;
-use super::host::{self, SparkEngineHost};
+use super::host::{self, HostFile, SparkEngineHost, TaskScope};
 use crate::error::{EngineError, Result};
+use crate::exec::{Cancellation, JoinTable};
+use crate::memory::TaskMemory;
 use crate::plan::{self, InputReader};
 use crate::proto;
+use crate::scan::ScanInput;
+use crate::spill::SpillDirectory;
+use crate::types::relabel;
 
 const EIO: c_int = 5;
 const EINVAL: c_int = 22;
@@ -52,11 +58,20 @@ pub(super) struct Execution {
     /// Giữ cây toán tử để đọc số đo. Reader đầu vào nằm trong stream đang chạy, không nằm ở đây.
     plan: Arc<dyn ExecutionPlan>,
     error: Mutex<Option<EngineError>>,
+    memory: Arc<TaskMemory>,
+    host: SparkEngineHost,
+    task: i64,
 }
 
 impl Execution {
     pub(super) fn plan(&self) -> &Arc<dyn ExecutionPlan> {
         &self.plan
+    }
+
+    /// Ép các phép sắp xếp đang nghỉ ghi ra đĩa. Gọi được khi luồng đầu ra đang chạy dở.
+    pub(super) fn spill(&self, bytes: usize) -> Result<()> {
+        let _scope = TaskScope::enter(self.host, self.task);
+        self.memory.spill(bytes)
     }
 
     /// Lỗi đầu tiên của lần chạy.
@@ -73,11 +88,14 @@ impl Execution {
     }
 }
 
-/// Dựng cây toán tử, chạy partition 0 và gói thành luồng đầu ra.
+/// Dựng cây toán tử, chạy và gói thành luồng đầu ra. `partition` là số thứ tự trong RDD.
 pub(super) fn start(
     plan_bytes: &[u8],
     inputs: Vec<InputReader>,
     task: i64,
+    split: Option<&[u8]>,
+    tables: Vec<Arc<JoinTable>>,
+    partition: i64,
 ) -> Result<(Arc<Execution>, FFI_ArrowArrayStream)> {
     let host = host::get()?;
     let fragment = plan::decode(plan_bytes)?;
@@ -89,13 +107,34 @@ pub(super) fn start(
             ))
         }
     };
-    let plan = plan::build(&fragment, inputs)?;
+    let scan = split
+        .map(|bytes| {
+            let split = proto::FileSplit::decode(bytes)
+                .map_err(|e| EngineError::internal(format!("không giải mã được FileSplit: {e}")))?;
+            Ok::<_, EngineError>(ScanInput {
+                split,
+                source: Arc::new(HostFile { host, task }),
+            })
+        })
+        .transpose()?;
+    let _scope = TaskScope::enter(host, task);
+    let plan = plan::build(&fragment, inputs, scan, tables, partition)?;
     let output = fragment
         .root
         .as_ref()
         .map_or(&[][..], |root| root.output.as_slice());
     let schema = export_schema(&plan.schema(), output);
-    let config = SessionConfig::new().with_batch_size(batch_size);
+    let cancellation = Cancellation(Box::new(move || host.is_cancelled(task)));
+    let memory = Arc::new(TaskMemory::new(
+        Box::new(move |bytes| host.acquire_memory(task, bytes)),
+        Box::new(move |bytes| host.release_memory(task, bytes)),
+    ));
+    let spill = SpillDirectory::new(Box::new(move || host.spill_file(task)));
+    let config = SessionConfig::new()
+        .with_batch_size(batch_size)
+        .with_extension(Arc::new(cancellation))
+        .with_extension(Arc::clone(&memory))
+        .with_extension(Arc::new(spill));
     let context = Arc::new(TaskContext::default().with_session_config(config));
     let stream = {
         let _guard = runtime()?.enter();
@@ -104,6 +143,9 @@ pub(super) fn start(
     let execution = Arc::new(Execution {
         plan,
         error: Mutex::new(None),
+        memory,
+        host,
+        task,
     });
     let state = Box::new(StreamState {
         execution: Arc::clone(&execution),
@@ -131,22 +173,46 @@ fn export_schema(schema: &SchemaRef, output: &[proto::Field]) -> SchemaRef {
         .zip(output)
         .map(|(field, column)| {
             let field = field.as_ref().clone().with_nullable(true);
-            if is_string(column) {
-                field.with_data_type(DataType::Utf8)
-            } else {
-                field
-            }
+            let exported = export_type(field.data_type(), column.r#type.as_ref());
+            field.with_data_type(exported)
         })
         .collect();
     Arc::new(Schema::new(fields))
 }
 
-fn is_string(field: &proto::Field) -> bool {
+/// Kiểu xuất ra ngoài của một cột, đổi Binary thành Utf8 ở mọi chỗ kế hoạch ghi STRING.
+fn export_type(actual: &DataType, declared: Option<&proto::DataType>) -> DataType {
     use proto::data_type::Kind;
-    matches!(
-        field.r#type.as_ref().and_then(|t| t.kind.as_ref()),
-        Some(Kind::Primitive(p)) if *p == proto::PrimitiveType::String as i32
-    )
+    match (actual, declared.and_then(|t| t.kind.as_ref())) {
+        (DataType::Binary, Some(Kind::Primitive(p)))
+            if *p == proto::PrimitiveType::String as i32 =>
+        {
+            DataType::Utf8
+        }
+        (DataType::List(field), Some(Kind::Array(array))) => {
+            DataType::List(export_field(field, array.element.as_deref()))
+        }
+        (DataType::Map(entries, sorted), Some(Kind::Map(map))) => {
+            let DataType::Struct(fields) = entries.data_type() else {
+                return actual.clone();
+            };
+            let declared = [map.key.as_deref(), map.value.as_deref()];
+            let fields = fields.iter().zip(declared).map(|(f, t)| export_field(f, t));
+            let pairs = DataType::Struct(fields.collect());
+            let entries = entries.as_ref().clone().with_data_type(pairs);
+            DataType::Map(Arc::new(entries), *sorted)
+        }
+        (DataType::Struct(fields), Some(Kind::Struct(declared))) => {
+            let fields = fields.iter().zip(&declared.fields);
+            DataType::Struct(fields.map(|(f, t)| export_field(f, Some(t))).collect())
+        }
+        _ => actual.clone(),
+    }
+}
+
+fn export_field(field: &FieldRef, declared: Option<&proto::DataType>) -> FieldRef {
+    let exported = export_type(field.data_type(), declared);
+    Arc::new(field.as_ref().clone().with_data_type(exported))
 }
 
 /// Đổi batch thành mảng struct theo đúng schema đầu ra.
@@ -168,7 +234,46 @@ fn export_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<FFI_ArrowArra
     Ok(FFI_ArrowArray::new(&data))
 }
 
-/// Đưa cột về offset 0 rồi đổi nhãn Binary thành Utf8 nếu cần, không kiểm tra UTF-8.
+/// Gói các cột có cùng `rows` dòng thành một struct gửi sang JVM.
+pub(super) fn export_columns(columns: &[ArrayRef], rows: usize) -> Result<FFI_ArrowArray> {
+    let fields = columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| Field::new(format!("c{i}"), column.data_type().clone(), true))
+        .collect();
+    let children = columns
+        .iter()
+        .map(|column| export_column(column.to_data(), column.data_type()))
+        .collect::<Result<Vec<_>>>()?;
+    let builder = ArrayData::builder(DataType::Struct(fields))
+        .len(rows)
+        .child_data(children);
+    // SAFETY: mọi cột có đúng kiểu của field và đúng số dòng, struct không có null.
+    let data = unsafe { builder.build_unchecked() };
+    Ok(FFI_ArrowArray::new(&data))
+}
+
+/// Cột duy nhất của struct mà JVM trả về.
+pub(super) fn import_column(array: FFI_ArrowArray, data_type: &DataType) -> Result<ArrayRef> {
+    import_columns(array, std::slice::from_ref(data_type))?
+        .pop()
+        .ok_or_else(|| EngineError::internal("JVM trả kết quả không có cột nào"))
+}
+
+/// Các cột của struct, kiểu theo đúng thứ tự.
+pub(super) fn import_columns(array: FFI_ArrowArray, types: &[DataType]) -> Result<Vec<ArrayRef>> {
+    let fields: Vec<Field> = types
+        .iter()
+        .enumerate()
+        .map(|(i, data_type)| Field::new(format!("c{i}"), data_type.clone(), true))
+        .collect();
+    // SAFETY: JVM dựng struct theo đúng kiểu ghi trong kế hoạch.
+    let mut data = unsafe { from_ffi_and_data_type(array, DataType::Struct(fields.into())) }?;
+    data.align_buffers();
+    Ok(StructArray::from(data).into_parts().1)
+}
+
+/// Đưa cột về offset 0 rồi đổi nhãn sang kiểu xuất ra ngoài, không kiểm tra UTF-8.
 fn export_column(data: ArrayData, target: &DataType) -> Result<ArrayData> {
     let data = if needs_copy(&data) {
         let mut copy = MutableArrayData::new(vec![&data], false, data.len());
@@ -177,22 +282,12 @@ fn export_column(data: ArrayData, target: &DataType) -> Result<ArrayData> {
     } else {
         data
     };
-    match (data.data_type(), target) {
-        (actual, expected) if actual == expected => Ok(data),
-        (DataType::Binary, DataType::Utf8) => {
-            let builder = data.into_builder().data_type(DataType::Utf8);
-            // SAFETY: Utf8 và Binary cùng bố trí bộ nhớ, byte sai UTF-8 không bị đọc như str.
-            Ok(unsafe { builder.build_unchecked() })
-        }
-        (actual, expected) => Err(EngineError::internal(format!(
-            "cột đầu ra có kiểu {actual} thay vì {expected}"
-        ))),
-    }
+    relabel(data, target)
 }
 
-/// Arrow Java bỏ qua offset, nên mảng bị slice phải được chép lại.
+/// Arrow Java bỏ qua offset, nên mảng bị slice phải được chép lại, kể cả khi nằm bên trong.
 fn needs_copy(data: &ArrayData) -> bool {
-    if data.offset() != 0 {
+    if data.offset() != 0 || data.child_data().iter().any(needs_copy) {
         return true;
     }
     matches!(data.data_type(), DataType::Binary | DataType::Utf8)
@@ -226,6 +321,7 @@ impl StreamState {
         if self.host.is_cancelled(self.task) {
             return Err(EngineError::Cancelled);
         }
+        let _scope = TaskScope::enter(self.host, self.task);
         match block_on(stream.next())? {
             Some(Ok(batch)) => export_batch(&batch, &self.schema).map(Some),
             Some(Err(error)) => Err(error.into()),
@@ -358,8 +454,16 @@ impl ImportedReader {
         if code != 0 {
             return Err(stream_error(&mut stream, code));
         }
-        let schema = Arc::new(Schema::try_from(&schema)?);
-        Ok(Self { stream, schema })
+        // Spark không kiểm tra cột ghi nullable=false, nên null ở đó không được làm hỏng batch.
+        let fields: Vec<Field> = Schema::try_from(&schema)?
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone().with_nullable(true))
+            .collect();
+        Ok(Self {
+            stream,
+            schema: Arc::new(Schema::new(fields)),
+        })
     }
 
     fn import(&self, array: FFI_ArrowArray) -> Result<RecordBatch, ArrowError> {
@@ -390,13 +494,53 @@ impl Iterator for ImportedReader {
         if array.is_released() {
             return None;
         }
-        Some(self.import(array))
+        // Bọc lại để phân biệt với lỗi do JVM báo, vì JVM không biết gì về lỗi này.
+        let batch = self.import(array).map_err(|error| {
+            let message = format!("không nhập được batch từ JVM: {error}");
+            ArrowError::ExternalError(Box::new(EngineError::internal(message)))
+        });
+        Some(batch)
     }
 }
 
 impl RecordBatchReader for ImportedReader {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
+    }
+}
+
+/// Giữ thông điệp khi luồng đầu vào báo lỗi, để bên gọi biết lỗi đến từ đâu dù nó đã bị đổi kiểu.
+pub(super) struct TrackedReader {
+    inner: InputReader,
+    failed: Arc<Mutex<Option<String>>>,
+}
+
+impl TrackedReader {
+    pub(super) fn new(inner: InputReader, failed: Arc<Mutex<Option<String>>>) -> Self {
+        Self { inner, failed }
+    }
+}
+
+impl Iterator for TrackedReader {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next();
+        match &item {
+            // Lỗi do chính engine tạo ra thì không phải của luồng đầu vào.
+            Some(Ok(_)) | Some(Err(ArrowError::ExternalError(_))) | None => {}
+            Some(Err(error)) => {
+                let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+                *failed = Some(error.to_string());
+            }
+        }
+        item
+    }
+}
+
+impl RecordBatchReader for TrackedReader {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
     }
 }
 
@@ -420,7 +564,7 @@ fn stream_error(stream: &mut FFI_ArrowArrayStream, code: c_int) -> ArrowError {
     ArrowError::CDataInterface(format!("luồng đầu vào trả mã {code}: {message}"))
 }
 
-/// Runtime dùng chung, chỉ để toán tử đọc file sau này có chỗ chạy IO.
+/// Runtime dùng chung cho các toán tử cần ngữ cảnh tokio.
 fn runtime() -> Result<&'static Runtime> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     RUNTIME
@@ -452,8 +596,8 @@ impl Wake for ThreadWaker {
 
 /// Chạy future ngay trên luồng đang gọi và cho phép lồng nhau.
 ///
-/// Hai lần chạy của engine có thể lồng nhau trên một luồng khi đầu vào gọi ngược về JVM, còn
-/// `Runtime::block_on` và `futures::executor::block_on` đều panic trong trường hợp đó.
+/// Hai lần chạy có thể lồng nhau trên một luồng khi đầu vào gọi ngược về JVM, còn
+/// `block_on` có sẵn sẽ panic khi đó.
 fn block_on<F: Future>(future: F) -> Result<F::Output> {
     // Guard nằm trên stack nên luôn được thả theo thứ tự ngược khi lồng nhau.
     let _guard = runtime()?.enter();

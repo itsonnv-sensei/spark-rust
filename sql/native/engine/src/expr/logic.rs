@@ -281,12 +281,15 @@ pub(super) mod testing {
         run(&CompileContext {
             input: &input,
             time_zone: "UTC",
+            zone: None,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::Decimal128Array;
+
     use super::testing::*;
     use super::*;
     use crate::proto::literal::Value;
@@ -387,6 +390,18 @@ mod tests {
                 "{op:?}"
             );
             assert_eq!(run(&expr, &input.slice(0, 0)).len(), 0);
+        }
+    }
+
+    #[test]
+    fn is_null_voi_decimal() {
+        let array = Decimal128Array::from(vec![Some(1), None]);
+        let array = array.with_precision_and_scale(38, 38).unwrap();
+        let input = batch(vec![Arc::new(array)]);
+        for (op, expected) in [(UnaryOp::IsNull, [F, T]), (UnaryOp::IsNotNull, [T, F])] {
+            let expr = UnaryPredicateExpr::new(op, col(0, DataType::Decimal128(38, 38)));
+            let expected = BooleanArray::from(expected.to_vec());
+            assert_eq!(run(&expr, &input), expected, "{op:?}");
         }
     }
 

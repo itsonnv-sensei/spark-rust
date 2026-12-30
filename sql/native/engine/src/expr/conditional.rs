@@ -61,14 +61,41 @@ impl Merge {
         self.remaining = &self.remaining & &!rows;
     }
 
+    /// Các dòng trong `rows` cùng lấy giá trị duy nhất của `value`.
+    fn assign_single(&mut self, rows: &BooleanBuffer, value: &ArrayRef) {
+        if rows.count_set_bits() == 0 {
+            return;
+        }
+        let source = self.sources.len();
+        for row in rows.set_indices() {
+            self.chosen[row] = (source, 0);
+        }
+        self.sources.push(Arc::clone(value));
+        self.remaining = &self.remaining & &!rows;
+    }
+
+    /// Tính `expr` cho các dòng trong `rows`.
+    fn assign_expr(
+        &mut self,
+        rows: &BooleanBuffer,
+        expr: &dyn SparkExpr,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        match expr.single_value() {
+            Some(value) => self.assign_single(rows, value),
+            None => self.assign(rows, evaluate_where(expr, batch, || rows.clone())?),
+        }
+        Ok(())
+    }
+
     /// Dòng không có nguồn nhận null.
     fn finish(mut self, data_type: &DataType) -> Result<ArrayRef> {
         let rows = self.chosen.len();
         let unassigned = !self.done();
         match self.sources.as_slice() {
             [] => return Ok(new_null_array(data_type, rows)),
-            // Một nguồn phủ mọi dòng thì không cần chép.
-            [only] if !unassigned => return Ok(Arc::clone(only)),
+            // Một nguồn phủ mọi dòng thì không cần chép, trừ khi đó là một giá trị duy nhất.
+            [only] if !unassigned && only.len() == rows => return Ok(Arc::clone(only)),
             _ => {}
         }
         if unassigned {
@@ -131,6 +158,13 @@ impl SparkExpr for CoalesceExpr {
         for child in &self.children {
             if merge.done() {
                 break;
+            }
+            if let Some(value) = child.single_value() {
+                if value.is_valid(0) {
+                    let rows = merge.remaining.clone();
+                    merge.assign_single(&rows, value);
+                }
+                continue;
             }
             let values = evaluate_where(child.as_ref(), batch, || merge.remaining.clone())?;
             let rows = &merge.remaining & &validity(values.as_ref());
@@ -218,14 +252,12 @@ impl SparkExpr for CaseExpr {
             if matched.count_set_bits() == 0 {
                 continue;
             }
-            let values = evaluate_where(value.as_ref(), batch, || matched.clone())?;
-            merge.assign(&matched, values);
+            merge.assign_expr(&matched, value.as_ref(), batch)?;
         }
         if let Some(otherwise) = &self.otherwise {
             if !merge.done() {
                 let rows = merge.remaining.clone();
-                let values = evaluate_where(otherwise.as_ref(), batch, || rows.clone())?;
-                merge.assign(&rows, values);
+                merge.assign_expr(&rows, otherwise.as_ref(), batch)?;
             }
         }
         merge.finish(&self.data_type)
@@ -384,6 +416,27 @@ mod tests {
     }
 
     #[test]
+    fn case_voi_decimal_giu_precision_scale() {
+        let decimal = |values: Vec<Option<i128>>| -> ArrayRef {
+            let array = Decimal128Array::from(values);
+            Arc::new(array.with_precision_and_scale(38, 18).unwrap())
+        };
+        let data_type = DataType::Decimal128(38, 18);
+        let input = batch(vec![
+            bools(&[T, F, N]),
+            decimal(vec![Some(1), Some(2), Some(3)]),
+            decimal(vec![Some(4), Some(5), None]),
+        ]);
+        let branches = vec![(when(0), col(1, data_type.clone()))];
+        let otherwise = Some(col(2, data_type.clone()));
+        let expr = CaseExpr::new(data_type.clone(), branches.clone(), otherwise);
+        assert_result(&expr, &input, decimal(vec![Some(1), Some(5), None]));
+        // Không có ELSE thì dòng không khớp là null cùng kiểu.
+        let expr = CaseExpr::new(data_type, branches, None);
+        assert_result(&expr, &input, decimal(vec![Some(1), None, None]));
+    }
+
+    #[test]
     fn sai_kieu_bi_tu_choi_khi_dung() {
         let int = || literal_expr(PrimitiveType::Int, Value::Integral(1));
         let flag = || literal_expr(PrimitiveType::Boolean, Value::Boolean(true));
@@ -403,5 +456,38 @@ mod tests {
             assert!(case_when(INT, &case(flag(), flag()), context).is_err());
             assert!(coalesce(DataType::Int64, &children, context).is_err());
         });
+    }
+
+    #[test]
+    fn nhanh_la_hang_so() {
+        let constant = |value: Option<i64>| {
+            let value = proto::Literal {
+                value: value.map(Value::Integral),
+            };
+            super::super::literal(&value, INT).unwrap()
+        };
+        let input = batch(vec![
+            bools(&[T, F, N, T]),
+            ints(&[Some(1), None, Some(3), None]),
+        ]);
+        let case = |first, last| CaseExpr::new(INT, vec![(when(0), first)], last);
+        let expr = case(constant(Some(7)), Some(constant(Some(8))));
+        assert_result(&expr, &input, ints(&[Some(7), Some(8), Some(8), Some(7)]));
+        let expr = case(constant(Some(7)), Some(col(1, INT)));
+        assert_result(&expr, &input, ints(&[Some(7), None, Some(3), Some(7)]));
+        let expr = case(constant(None), Some(constant(Some(8))));
+        assert_result(&expr, &input, ints(&[None, Some(8), Some(8), None]));
+        // Một hằng phủ mọi dòng vẫn phải trả đủ số dòng
+        let all = batch(vec![bools(&[T, T, T]), ints(&[None, None, None])]);
+        let expected = ints(&[Some(7), Some(7), Some(7)]);
+        assert_result(&case(constant(Some(7)), None), &all, expected);
+
+        let children = vec![constant(None), col(1, INT), constant(Some(9)), col(1, INT)];
+        let expr = CoalesceExpr::new(INT, children);
+        assert_result(&expr, &input, ints(&[Some(1), Some(9), Some(3), Some(9)]));
+        let expr = CoalesceExpr::new(INT, vec![constant(Some(9)), col(1, INT)]);
+        assert_result(&expr, &input, ints(&[Some(9); 4]));
+        let expr = CoalesceExpr::new(INT, vec![constant(None), constant(None)]);
+        assert_result(&expr, &input, ints(&[None; 4]));
     }
 }

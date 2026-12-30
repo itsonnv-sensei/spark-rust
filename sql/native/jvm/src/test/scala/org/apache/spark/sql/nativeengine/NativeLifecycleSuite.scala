@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.nativeengine
 
+import java.io.IOException
 import java.nio.file.{Files, Paths}
 import java.util.UUID
 import java.util.concurrent.{Callable, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
@@ -30,11 +31,13 @@ import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.{Field, Schema}
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.memory.MemoryConsumer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, CombineFilters}
 import org.apache.spark.sql.catalyst.optimizer.{PushDownPredicates, PushPredicateThroughNonJoin}
 import org.apache.spark.sql.classic
+import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.nativeengine.proto.EngineError
 import org.apache.spark.sql.test.TestSparkSession
@@ -100,6 +103,19 @@ private[nativeengine] object LifecycleProbe {
       InternalRow(i.toLong, i % 2 == 0, true)
     }
 
+  /** Chiếm hết bộ nhớ của task, bị ép ghi ra đĩa thì báo lỗi như khi đĩa hỏng. */
+  def hoarding(rows: Iterator[InternalRow]): Iterator[InternalRow] = {
+    val context = TaskContext.get()
+    val manager = context.taskMemoryManager()
+    val hoarder = new MemoryConsumer(manager, manager.getTungstenMemoryMode) {
+      override def spill(size: Long, trigger: MemoryConsumer): Long =
+        if (trigger eq this) 0L else throw new IOException("đĩa hỏng")
+    }
+    val held = hoarder.acquireMemory(1L << 40)
+    context.addTaskCompletionListener[Unit](_ => hoarder.freeMemory(held))
+    rows
+  }
+
   /** Chỉ lần thử đầu của mỗi task bị lỗi. */
   def flakyAt(position: Int): Int => Iterator[InternalRow] = partition => {
     attempts.incrementAndGet()
@@ -141,6 +157,14 @@ trait NativeLifecycleSupport extends NativeEngineTestBase {
     super.beforeEach()
     LifecycleProbe.reset()
   }
+
+  /** So với Spark, chấp nhận phần chạy bằng Spark khi câu truy vấn có UDF. */
+  protected def checkSegments(query: String, confs: (String, String)*): SparkPlan =
+    if (query.contains("same_id")) {
+      checkPartlyNative(query, FallbackReason.EXPRESSION, confs: _*)
+    } else {
+      checkNative(query, confs: _*)
+    }
 
   /** Tạo view src từ nguồn tự viết, xong thì bỏ view. */
   protected def withSource(
@@ -215,7 +239,7 @@ class NativeLifecycleSuite extends NativeLifecycleSupport {
         val read = spark.sparkContext.longAccumulator("số dòng đã đọc")
         withSource(LifecycleProbe.counted(read, every)) {
           val limited = s"$query limit $limit"
-          val plan = checkNative(limited, smallBatch, keepLayers)
+          val plan = checkSegments(limited, smallBatch, keepLayers)
           assert(nativePlans(plan).size >= segments, plan.toString)
 
           read.reset()
@@ -281,14 +305,14 @@ class NativeLifecycleSuite extends NativeLifecycleSupport {
   Seq(50 -> 5, 50 -> 25, 250 -> 125).foreach { case (position, limit) =>
     test(s"LIMIT $limit dừng trước lỗi ANSI ở dòng $position") {
       withSource(LifecycleProbe.numbered(1000)) {
-        checkNative(s"${divideQuery(position)} limit $limit", ansi, smallBatch, keepLayers)
+        checkSegments(s"${divideQuery(position)} limit $limit", ansi, smallBatch, keepLayers)
       }
     }
 
     test(s"LIMIT $limit dừng trước ngoại lệ của nguồn ở dòng $position") {
       withSource(LifecycleProbe.failingAt(position)) {
         checkNative(s"$simple limit $limit", smallBatch)
-        val plan = checkNative(s"$nested limit $limit", smallBatch, keepLayers)
+        val plan = checkSegments(s"$nested limit $limit", smallBatch, keepLayers)
         assert(nativePlans(plan).size >= 2, plan.toString)
       }
     }
@@ -320,8 +344,12 @@ class NativeLifecycleSuite extends NativeLifecycleSupport {
   test("đoạn không có cột đầu ra trên nhiều batch") {
     withSource(LifecycleProbe.numbered(1050), partitions = 3) {
       Seq(true, false).foreach { aqe =>
-        val plan = checkNative("select count(*) from src where flag",
-          smallBatch, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString)
+        val adaptive = SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString
+        checkNative("select count(*) from src where flag", smallBatch, adaptive)
+        // count được gộp ngay trong Rust, còn spark_sum do Spark gộp nên đoạn Rust không có cột
+        registerSparkOnly()
+        val plan = checkPartlyNative("select spark_sum(1L) from src where flag",
+          FallbackReason.EXPRESSION, smallBatch, adaptive)
         assert(nativePlans(plan).exists(_.output.isEmpty), plan.toString)
       }
     }
@@ -363,6 +391,20 @@ class NativeLifecycleSuite extends NativeLifecycleSupport {
         }
       } finally {
         pool.shutdownNow()
+      }
+    }
+  }
+
+  test("bên khác trong task ghi đĩa lỗi khi engine xin bộ nhớ thì task hỏng như Spark") {
+    Seq("false", "true").foreach { engine =>
+      withSQLConf(NativeEngineConf.ENABLED.key -> engine) {
+        val df = spark.range(0, 100000, 1, 1).selectExpr("id", "hash(id) as h")
+          .sortWithinPartitions("h")
+        val plan = df.queryExecution.executedPlan
+        assert(nativePlans(plan).nonEmpty == engine.toBoolean, plan)
+        val rows = df.queryExecution.toRdd.mapPartitions(LifecycleProbe.hoarding)
+        val error = intercept[SparkException](rows.count())
+        assert(error.getMessage.contains("SPILL_OUT_OF_MEMORY"), error.getMessage)
       }
     }
   }
@@ -449,7 +491,7 @@ class NativeLifecycleRetrySuite extends NativeLifecycleSupport {
     Seq(simple -> 1, nested -> 2).foreach { case (query, segments) =>
       test(s"task chạy lại sau lỗi ở dòng $position, $segments đoạn Rust") {
         withSource(LifecycleProbe.flakyAt(position), partitions = 2) {
-          val plan = checkNative(query, smallBatch, keepLayers)
+          val plan = checkSegments(query, smallBatch, keepLayers)
           assert(nativePlans(plan).size >= segments, plan.toString)
 
           LifecycleProbe.attempts.set(0)

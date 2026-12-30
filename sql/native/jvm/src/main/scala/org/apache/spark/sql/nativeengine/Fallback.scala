@@ -24,7 +24,7 @@ import org.apache.spark.sql.execution.SparkPlan
 /** Mã lý do trả về Spark, đúng như mục 8 của HO_TRO.md. */
 private[sql] object FallbackReason extends Enumeration {
   val JAVA_VERSION, LIBRARY_NOT_FOUND, OPERATOR, DATA_TYPE, COLLATION, EXPRESSION,
-    EVAL_MODE, CAST, NON_DETERMINISTIC = Value
+    EVAL_MODE, CAST, FILE_SCAN, NON_DETERMINISTIC = Value
 }
 
 /** Một lý do khiến toán tử tiếp tục chạy bằng Spark, kèm tên phần không được hỗ trợ. */

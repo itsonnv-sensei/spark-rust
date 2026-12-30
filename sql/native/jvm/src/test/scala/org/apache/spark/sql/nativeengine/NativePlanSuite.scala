@@ -248,8 +248,7 @@ class NativePlanSuite extends NativeEngineTestBase {
 
   Seq(
     "group by" -> s"select i, count(*), max(id) from $segment a group by i",
-    "group by số thực" -> s"select d, count(*) from $segment a group by d",
-    "order by" -> s"select s, id from $segment a order by s desc nulls last, id",
+    "order by"-> s"select s, id from $segment a order by s desc nulls last, id",
     "order by giảm dần" -> s"select id, d from $segment a order by id desc",
     "join" -> (s"select a.id, a.s, b.d from $segment a " +
       s"join $segment b on a.id = b.id"),
@@ -259,6 +258,12 @@ class NativePlanSuite extends NativeEngineTestBase {
       test(s"$name phía trên đoạn Rust, AQE=$aqe") {
         checkNative(query, withAqe(aqe))
       }
+    }
+  }
+
+  Seq(true, false).foreach { aqe =>
+    test(s"group by số thực phía trên đoạn Rust, AQE=$aqe") {
+      checkNative(s"select d, count(*) from $segment a group by d", withAqe(aqe))
     }
   }
 
@@ -282,28 +287,28 @@ class NativePlanSuite extends NativeEngineTestBase {
 
   // Mỗi mã lý do, chỉ dùng những thứ không bao giờ được hỗ trợ.
   Seq(
-    (FallbackReason.DATA_TYPE, "ARRAY", "select c, id from arrays"),
-    (FallbackReason.DATA_TYPE, "MAP", "select c, id from maps"),
-    (FallbackReason.DATA_TYPE, "STRUCT", "select c, id from structs"),
-    (FallbackReason.DATA_TYPE, "bỏ cột ARRAY", "select id from arrays"),
-    (FallbackReason.DATA_TYPE, "hằng ARRAY", "select id, array(1, 2) as a from single"),
-    (FallbackReason.COLLATION, "cột", "select c, id from collated"),
-    (FallbackReason.COLLATION, "hằng", "select id, 'a' collate utf8_lcase as c from single"),
+    (FallbackReason.DATA_TYPE, "GEOMETRY",
+      "select id, st_geomfromwkb(x'0101000000000000000000f03f0000000000000040') as c from single"),
+    (FallbackReason.COLLATION, "đối số", "select c rlike 'a.' as n, id from collated"),
+    (FallbackReason.COLLATION, "kết quả", "select initcap(c) as c, id from collated"),
     (FallbackReason.EXPRESSION, "UDF trong Project", "select plus_one(id) as p, id from single"),
     (FallbackReason.EXPRESSION, "UDF trong Filter", "select id from single where is_even(id)"),
-    (FallbackReason.EXPRESSION, "subquery",
-      "select id, (select max(id) from range(3)) as m from single"),
-    (FallbackReason.NON_DETERMINISTIC, "rand", "select id, rand(42) as r from single"),
-    (FallbackReason.NON_DETERMINISTIC, "monotonically_increasing_id",
-      "select id, monotonically_increasing_id() as m from single"),
-    (FallbackReason.NON_DETERMINISTIC, "spark_partition_id",
-      "select id, spark_partition_id() as p from single"),
-    (FallbackReason.OPERATOR, "sắp xếp", "select id from single order by id desc"),
+    (FallbackReason.NON_DETERMINISTIC, "shuffle",
+      "select id, shuffle(array(id, 1, 2), 42) as r from single"),
     (FallbackReason.OPERATOR, "limit", "select id from single limit 3"),
     (FallbackReason.OPERATOR, "range", "select id from range(5)")
   ).foreach { case (reason, name, query) =>
     test(s"quay về Spark với lý do $reason: $name") {
       Seq(true, false).foreach(aqe => checkFallback(query, reason, withAqe(aqe)))
+    }
+  }
+
+  test("kiểu lồng nhau và hàm theo vị trí chạy bằng Rust") {
+    Seq("select c, id from arrays", "select c, id from maps", "select c, id from structs",
+      "select id from arrays", "select id, array(1, 2) as a from single",
+      "select id, rand(42) as r, monotonically_increasing_id() as m, spark_partition_id() as p " +
+        "from single").foreach { query =>
+      Seq(true, false).foreach(aqe => checkNative(query, withAqe(aqe)))
     }
   }
 
@@ -396,18 +401,25 @@ class NativePlanSuite extends NativeEngineTestBase {
 
   Seq(true, false).foreach { aqe =>
     test(s"scalar subquery chứa đoạn Rust, AQE=$aqe") {
-      checkPartlyNative(
+      val plan = checkNative(
         "select id, (select max(x) from (select s as k, id as x from t where flag) a) as m " +
-          "from single",
-        FallbackReason.EXPRESSION, withAqe(aqe))
+          "from single", withAqe(aqe))
+      assert(plan.exists {
+        case native: NativeExec => native.scalarSubqueries.nonEmpty
+        case _ => false
+      } || aqe, plan)
     }
 
     test(s"broadcast join với một bên là đoạn Rust, AQE=$aqe") {
+      val from = "select /*+ broadcast(r) */ l.id, r.s from single l "
       val plan = checkNative(
-        "select /*+ broadcast(r) */ l.id, r.s from single l " +
-          "join (select s, id from t where flag) r on l.id = r.id",
-        withAqe(aqe))
-      assert(collect(plan) { case j: BroadcastHashJoinExec => j }.nonEmpty, plan.toString)
+        from + "join (select s, id from t where flag) r on l.id = r.id", withAqe(aqe))
+      assert(collect(plan) { case j: BroadcastHashJoinExec => j }.isEmpty, plan.toString)
+      // Điều kiện phụ dùng sin nên phép nối ở lại Spark, hai bên vẫn là đoạn Rust
+      val mixed = checkPartlyNative(
+        from + "left join (select s, id from t where flag) r " +
+          "on l.id = r.id and sin(l.id + r.id) < 2", FallbackReason.EXPRESSION, withAqe(aqe))
+      assert(collect(mixed) { case j: BroadcastHashJoinExec => j }.nonEmpty, mixed.toString)
     }
 
     test(s"union hai đoạn Rust, AQE=$aqe") {

@@ -261,13 +261,15 @@ class StringDateTimeSuite extends NativeEngineTestBase {
 
   // 2. So sánh khác kiểu.
 
-  test("so sánh hai cột khác kiểu ngày giờ hoặc chuỗi quay về Spark vì CAST") {
-    Seq("d = ts", "d < n", "ts = n", "ts <=> n", "cast(ts as date)", "cast(s as date) = d",
-      "s = date'2024-03-10'", "coalesce(d, ts)").foreach { expr =>
-      checkFallback(s"select id, $expr as r from cmp", FallbackReason.CAST)
-    }
-    Seq("d < ts", "ts >= n").foreach { condition =>
-      checkFallback(s"select * from cmp where $condition", FallbackReason.CAST)
+  test("so sánh hai cột khác kiểu ngày giờ hoặc chuỗi chạy bằng Rust, ANSI và LEGACY") {
+    withEachAnsiMode {
+      Seq("d = ts", "d < n", "ts = n", "ts <=> n", "cast(ts as date)", "cast(s as date) = d",
+        "s = date'2024-03-10'", "coalesce(d, ts)").foreach { expr =>
+        checkNative(s"select id, $expr as r from cmp")
+      }
+      Seq("d < ts", "ts >= n").foreach { condition =>
+        checkNative(s"select * from cmp where $condition")
+      }
     }
   }
 
@@ -295,46 +297,71 @@ class StringDateTimeSuite extends NativeEngineTestBase {
       "from cmp", ansi(false), toText)
   }
 
-  test("NTZ so với thời điểm ở giờ lặp lại sau khi lùi đồng hồ quay về Spark vì CAST") {
+  test("NTZ so với thời điểm ở giờ lặp lại sau khi lùi đồng hồ chạy bằng Rust") {
     val losAngeles = zone("America/Los_Angeles")
     val later = "timestamp'2024-11-03 09:30:00Z'"
-    checkFallback(s"select id, n < $later as r from cmp", FallbackReason.CAST, losAngeles)
-    checkFallback(s"select * from cmp where n >= $later", FallbackReason.CAST, losAngeles)
+    checkNative(s"select id, n < $later as r from cmp", losAngeles)
+    checkNative(s"select * from cmp where n >= $later", losAngeles)
     checkNative(s"select id, n < $later as r from cmp", zone("UTC"))
   }
 
-  // 3. Hàm chưa hỗ trợ.
+  // 3. Hàm chuỗi và ngày giờ.
 
-  private val unsupported: Seq[String] = Seq(
+  private val supported: Seq[String] = Seq(
     "upper(s)", "lower(s)", "concat(s, t)", "concat(s, 'x')", "substring(s, 1, 2)", "length(s)",
     "s like 'abc%'", "s like '%c'", "s like '%b%'", "s like 'a_c'", "s like 'a%c'",
     "startswith(s, 'ab')", "endswith(s, 'c')", "contains(s, 'X')", "year(d)", "month(ts)",
     "date_add(d, 1)", "date_sub(d, 1)", "d + 1", "d - 1", "datediff(d, d2)", "last_day(d)",
-    "date_trunc('month', ts)", "trunc(d, 'year')", "add_months(d, 1)")
+    "date_trunc('month', ts)", "trunc(d, 'year')", "add_months(d, 1)",
+    "regexp_replace(s, 'a', 'b')", "format_string('%s|%s', s, t)", "initcap(s)",
+    "date_format(d, 'EEEE')")
 
-  test("hàm chuỗi và ngày giờ chưa hỗ trợ trong Project quay về Spark vì EXPRESSION") {
-    unsupported.foreach { expr =>
-      checkFallback(s"select id, $expr as r from fn", FallbackReason.EXPRESSION)
+  private val unsupported: Seq[String] = Seq(
+    "spark_only(s)", "format_string('%.2f', cast(id as double))", "regexp_replace(s, '\\\\bab', 'b')")
+
+  test("hàm chuỗi và ngày giờ đã hỗ trợ trong Project chạy bằng Rust, ANSI và LEGACY") {
+    withEachAnsiMode {
+      supported.foreach { expr =>
+        checkNative(s"select id, $expr as r from fn")
+      }
     }
   }
 
-  test("hàm chưa hỗ trợ trong Filter quay về Spark vì EXPRESSION") {
+  test("hàm đã hỗ trợ trong Filter chạy bằng Rust") {
     Seq("s like 'abc%'", "length(s) > 1", "year(d) = 2024", "d + 1 > d2",
       "upper(s) = 'ABC'").foreach { condition =>
-      checkFallback(s"select * from fn where $condition", FallbackReason.EXPRESSION)
+      checkNative(s"select * from fn where $condition")
     }
-    checkFallback("select * from fn where s like 'abc'", FallbackReason.EXPRESSION,
+    checkNative("select * from fn where s like 'abc'",
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> LikeSimplification.ruleName)
   }
 
-  test("đổi chuỗi hoặc thời điểm sang ngày quay về Spark vì CAST") {
+  test("hàm chưa hỗ trợ trong Project và Filter quay về Spark vì EXPRESSION") {
+    registerSparkOnly()
+    unsupported.foreach { expr =>
+      checkFallback(s"select id, $expr as r from fn", FallbackReason.EXPRESSION)
+    }
+    Seq("spark_only(s) = 'Abc'",
+      "regexp_replace(s, '\\\\bab', 'b') = 'bc'")
+      .foreach { condition =>
+        checkFallback(s"select * from fn where $condition", FallbackReason.EXPRESSION)
+      }
+  }
+
+  test("đổi chuỗi hoặc thời điểm sang ngày chạy bằng Rust") {
     Seq("cast(s as date)", "to_date(s)", "cast(ts as date)", "to_date(ts)").foreach { expr =>
-      checkFallback(s"select id, $expr as r from fn", FallbackReason.CAST, ansi(false))
+      checkNative(s"select id, $expr as r from fn", ansi(false))
     }
   }
 
-  test("hiệu hai ngày cho cột INTERVAL nên quay về Spark vì DATA_TYPE") {
-    checkFallback("select id, d - d2 as r from fn", FallbackReason.DATA_TYPE)
+  test("đổi chuỗi sang thời điểm chạy bằng Rust") {
+    Seq("cast(s as timestamp)", "cast(s as timestamp_ntz)", "to_timestamp(s)").foreach { expr =>
+      checkNative(s"select id, $expr as r from fn", ansi(false))
+    }
+  }
+
+  test("hiệu hai ngày cho cột INTERVAL chạy bằng Rust") {
+    checkNative("select id, d - d2 as r from fn")
   }
 
   test("hàm được tính sẵn hoặc được bộ tối ưu đổi thành phép so sánh thì chạy bằng Rust") {
@@ -367,8 +394,8 @@ class StringDateTimeSuite extends NativeEngineTestBase {
 
   test("rỗng, byte 0 và UTF-8 không hợp lệ giữ đúng byte sau CASE, COALESCE, nullif") {
     val query = computedKeys + "select id, hex(k), hex(m), hex(c) from x order by k, m, c, id"
-    checkPartlyNative(query, FallbackReason.EXPRESSION)
-    checkPartlyNative(query, FallbackReason.EXPRESSION, batch(5), noWholeStage)
+    checkNative(query)
+    checkNative(query, batch(5), noWholeStage)
   }
 
   test("group by và distinct trên khoá chuỗi byte do Rust tính") {
@@ -396,31 +423,30 @@ class StringDateTimeSuite extends NativeEngineTestBase {
     checkNative("select * from plain where s > 'A'")
   }
 
-  test("view có một cột collation quay về Spark dù câu chỉ dùng cột khác") {
+  test("view có một cột collation chạy bằng Rust") {
     // View từ RDD không cắt cột nên cột collation vẫn là đầu vào của toán tử.
-    checkFallback("select id as k, s from coll", FallbackReason.COLLATION)
-    checkFallback("select id, s = 'a' as r from coll", FallbackReason.COLLATION)
-    checkFallback("select * from coll where s = 'a'", FallbackReason.COLLATION)
-    checkFallback("select id, c = 'a' as r from coll", FallbackReason.COLLATION)
+    checkNative("select id as k, s from coll")
+    checkNative("select id, s = 'a' as r from coll")
+    checkNative("select * from coll where s = 'a'")
+    checkNative("select id, c = 'a' as r from coll")
   }
 
-  test("biểu thức có collation trên cột utf8_binary quay về Spark") {
+  test("biểu thức có collation trên cột utf8_binary chạy bằng Rust") {
     Seq("s collate utf8_lcase = 'A'", "collate(s, 'unicode')", "s collate utf8_lcase",
       "case when id > 1 then s collate utf8_lcase else 'x' end").foreach { expr =>
-      checkFallback(s"select id, $expr as r from plain", FallbackReason.COLLATION)
+      checkNative(s"select id, $expr as r from plain")
     }
-    checkFallback("select * from plain where s collate utf8_lcase = 'a'",
-      FallbackReason.COLLATION)
+    checkNative("select * from plain where s collate utf8_lcase = 'a'")
   }
 
-  test("Parquet cắt cột collation thì phần còn lại chạy bằng Rust") {
+  test("Parquet có cột collation đọc và lọc bằng Rust") {
     withTempPath { path =>
       spark.table("coll").write.parquet(path.getCanonicalPath)
       withView("coll_pq") {
         spark.read.parquet(path.getCanonicalPath).createOrReplaceTempView("coll_pq")
         checkNative("select id, s = 'a' as r, coalesce(s, 'z') as k from coll_pq")
-        checkFallback("select * from coll_pq where s = 'a'", FallbackReason.COLLATION)
-        checkFallback("select id, c = 'a' as r from coll_pq", FallbackReason.COLLATION)
+        checkNative("select * from coll_pq where s = 'a'")
+        checkNative("select id, c = 'a' as r from coll_pq")
       }
     }
   }
@@ -430,13 +456,21 @@ class StringDateTimeSuite extends NativeEngineTestBase {
   Seq(
     "TIME" -> "time'12:34:56.123456'",
     "INTERVAL ngày" -> "interval '1 02:03:04' day to second",
-    "INTERVAL tháng" -> "interval '1-2' year to month",
+    "INTERVAL tháng" -> "interval '1-2' year to month").foreach { case (name, value) =>
+    test(s"cột $name đi qua engine") {
+      sqlView("other_type", s"select * from values (1L, $value), (2L, null) as t(id, c)")
+      checkNative("select * from other_type where id > 0")
+      checkNative("select id as k, c from other_type")
+    }
+  }
+
+  Seq(
     "INTERVAL lịch" -> "make_interval(1, 2, 3, 4)",
     "VARIANT" -> "parse_json('{\"a\": 1}')").foreach { case (name, value) =>
-    test(s"cột $name quay về Spark vì DATA_TYPE") {
+    test(s"cột $name giữ dưới dạng STRUCT") {
       sqlView("other_type", s"select * from values (1L, $value), (2L, null) as t(id, c)")
-      checkFallback("select * from other_type where id > 0", FallbackReason.DATA_TYPE)
-      checkFallback("select id as k, c from other_type", FallbackReason.DATA_TYPE)
+      checkNative("select * from other_type where id > 0")
+      checkNative("select id as k, c from other_type")
     }
   }
 
@@ -448,8 +482,8 @@ class StringDateTimeSuite extends NativeEngineTestBase {
       spark.sql("insert into varchar_t values (1, 'ab'), (2, ''), (3, null)")
 
       checkNative("select id, v, v = 'ab' as r from varchar_t where id > 0")
-      // Spark thêm biểu thức đệm khoảng trắng khi đọc CHAR, còn Filter trên id vẫn là Rust.
-      checkPartlyNative("select * from char_t where id > 0", FallbackReason.EXPRESSION)
+      // Spark thêm biểu thức đệm khoảng trắng khi đọc CHAR
+      checkNative("select * from char_t where id > 0")
       checkNative("select * from char_t where id > 0",
         SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
 
@@ -538,12 +572,14 @@ class StringDateTimeSuite extends NativeEngineTestBase {
       checkNative(report("status"), keepProject)
       checkNative(report("status"), keepProject, noWholeStage, batch(64),
         zone("Asia/Ho_Chi_Minh"))
+      checkNative(report("lower(status)"), keepProject)
     }
   }
 
   test("báo cáo giao dịch có hàm chưa hỗ trợ chỉ quay về Spark một phần, ANSI và LEGACY") {
+    registerSparkOnly()
     withEachAnsiMode {
-      checkPartlyNative(report("lower(status)"), FallbackReason.EXPRESSION, keepProject)
+      checkPartlyNative(report("spark_only(status)"), FallbackReason.EXPRESSION, keepProject)
     }
   }
 }

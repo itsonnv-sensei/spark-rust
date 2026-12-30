@@ -40,13 +40,24 @@ pub struct RowError {
 pub enum EngineError {
     Row(RowError),
     /// Luồng đầu vào ở vị trí này báo lỗi.
-    Input(u32),
+    Input {
+        index: u32,
+        message: String,
+    },
     OutOfMemory {
         requested: i64,
         granted: i64,
     },
     Cancelled,
+    /// Kết quả của cả batch quá lớn. Toán tử cắt đôi batch rồi tính lại.
+    BatchTooLarge,
     Internal(String),
+    /// INTERNAL_ERROR mà Spark cũng ném, thông điệp phải giống hệt.
+    SparkInternal(&'static str),
+    /// File có đặc điểm engine không đọc. Chỉ xảy ra lúc mở, JVM đọc lại file bằng Spark.
+    UnsupportedFile(String),
+    /// Đọc byte hoặc giải mã file bị lỗi.
+    File(String),
 }
 
 impl EngineError {
@@ -70,6 +81,17 @@ impl EngineError {
         }
     }
 
+    /// Đổi vị trí dòng lỗi của một lát sang vị trí trong batch gốc, lát đứng sau `rows` dòng.
+    pub fn after(self, rows: usize) -> Self {
+        match self {
+            Self::Row(error) => Self::Row(RowError {
+                row: error.row + rows,
+                ..error
+            }),
+            other => other,
+        }
+    }
+
     pub fn to_proto(&self) -> proto::EngineError {
         use proto::engine_error::Kind;
         let kind = match self {
@@ -77,7 +99,10 @@ impl EngineError {
                 expression_id: e.expression_id,
                 operands: e.operands.clone(),
             }),
-            Self::Input(index) => Kind::Input(proto::InputError { index: *index }),
+            Self::Input { index, message } => Kind::Input(proto::InputError {
+                index: *index,
+                message: message.clone(),
+            }),
             Self::OutOfMemory { requested, granted } => {
                 Kind::OutOfMemory(proto::OutOfMemoryError {
                     requested_bytes: *requested,
@@ -85,7 +110,11 @@ impl EngineError {
                 })
             }
             Self::Cancelled => Kind::Cancelled(proto::Cancelled {}),
+            Self::BatchTooLarge => Kind::Internal(self.to_string()),
             Self::Internal(message) => Kind::Internal(message.clone()),
+            Self::SparkInternal(message) => Kind::SparkInternal((*message).to_string()),
+            Self::UnsupportedFile(reason) => Kind::UnsupportedFile(reason.clone()),
+            Self::File(message) => Kind::File(message.clone()),
         };
         proto::EngineError { kind: Some(kind) }
     }
@@ -95,12 +124,18 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Row(e) => write!(f, "biểu thức {} lỗi ở dòng {}", e.expression_id, e.row),
-            Self::Input(index) => write!(f, "luồng đầu vào {index} báo lỗi"),
+            Self::Input { index, message } => {
+                write!(f, "luồng đầu vào {index} báo lỗi: {message}")
+            }
             Self::OutOfMemory { requested, granted } => {
                 write!(f, "xin {requested} byte bộ nhớ nhưng chỉ được {granted}")
             }
             Self::Cancelled => write!(f, "task đã bị huỷ"),
+            Self::BatchTooLarge => write!(f, "kết quả của biểu thức quá lớn"),
             Self::Internal(message) => write!(f, "{message}"),
+            Self::SparkInternal(message) => write!(f, "{message}"),
+            Self::UnsupportedFile(reason) => write!(f, "không đọc được file: {reason}"),
+            Self::File(message) => write!(f, "lỗi đọc file {message}"),
         }
     }
 }

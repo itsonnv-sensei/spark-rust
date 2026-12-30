@@ -20,11 +20,17 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod bloom;
 pub mod error;
 pub mod exec;
 pub mod expr;
 pub mod ffi;
+pub mod memory;
 pub mod plan;
+mod rebase;
+pub mod scan;
+pub mod sink;
+pub mod spill;
 pub mod types;
 
 /// Mã sinh từ `engine.proto`.

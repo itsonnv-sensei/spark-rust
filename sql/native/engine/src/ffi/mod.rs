@@ -17,28 +17,32 @@
 //!
 //! Mọi thân hàm đều chạy trong `catch_unwind`, vì panic không được vượt qua giao diện C.
 
-mod host;
+pub(crate) mod host;
 mod stream;
 
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use datafusion_physical_plan::metrics::MetricValue;
 use datafusion_physical_plan::ExecutionPlan;
 use prost::Message;
 
+pub(crate) use host::evaluate as evaluate_on_host;
+pub(crate) use host::finish_aggregate as finish_on_host;
+pub(crate) use host::update_aggregate as update_on_host;
 pub use host::{SparkEngineHost, SparkEngineSink};
 
 use crate::error::{EngineError, Result};
+use crate::exec::JoinTable;
 use crate::plan::InputReader;
 use crate::proto;
-use stream::{Execution, ImportedReader};
+use stream::{Execution, ImportedReader, TrackedReader};
 
 /// Phải khớp `SPARK_ENGINE_ABI_VERSION` trong `engine.h`.
-const ABI_VERSION: i32 = 1;
+const ABI_VERSION: i32 = 8;
 
 /// Mã trả về khi hàm lỗi.
 const FAILURE: i32 = 1;
@@ -53,6 +57,10 @@ pub struct SparkEngineOpenInfo {
     pub n_inputs: i64,
     pub task: i64,
     pub partition: i64,
+    pub split: *const u8,
+    pub split_length: i64,
+    pub tables: *const i64,
+    pub n_tables: i64,
 }
 
 /// Chạy `body` và đổi panic thành lỗi internal.
@@ -139,32 +147,49 @@ unsafe fn open(
     if out_handle.is_null() || out_stream.is_null() {
         return Err(EngineError::internal("con trỏ đầu ra là NULL"));
     }
-    let length = usize::try_from(info.plan_length)
-        .map_err(|_| EngineError::internal("độ dài kế hoạch bị âm"))?;
-    let plan = match (info.plan.is_null(), length) {
-        (_, 0) => &[][..],
-        (true, _) => return Err(EngineError::internal("con trỏ kế hoạch là NULL")),
-        // SAFETY: plan khác NULL và có đúng plan_length byte trong suốt lời gọi.
-        (false, _) => unsafe { slice::from_raw_parts(info.plan, length) },
+    // SAFETY: info hợp lệ theo điều kiện của hàm.
+    let tables = unsafe { take_tables(info) }?;
+    // SAFETY: plan có đúng plan_length byte trong suốt lời gọi.
+    let plan = unsafe { bytes_at(info.plan, info.plan_length, "kế hoạch") }?;
+    let split = if info.split.is_null() {
+        None
+    } else {
+        // SAFETY: split khác NULL và có đúng split_length byte trong suốt lời gọi.
+        Some(unsafe { bytes_at(info.split, info.split_length, "FileSplit") }?)
     };
     let readers = streams
         .into_iter()
         .zip(0u32..)
         .map(|(stream, index)| match ImportedReader::new(stream) {
             Ok(reader) => Ok(Box::new(reader) as InputReader),
-            Err(error) => {
-                log::warn!("không đọc được schema của đầu vào {index}: {error}");
-                Err(EngineError::Input(index))
-            }
+            Err(error) => Err(EngineError::Input {
+                index,
+                message: format!("không đọc được schema: {error}"),
+            }),
         })
         .collect::<Result<Vec<_>>>()?;
     log::debug!("mở task {} partition {}", info.task, info.partition);
-    let (execution, stream) = stream::start(plan, readers, info.task)?;
+    let (execution, stream) =
+        stream::start(plan, readers, info.task, split, tables, info.partition)?;
     // SAFETY: out_handle khác NULL.
     unsafe { out_handle.write(into_handle(execution)) };
     // SAFETY: out_stream khác NULL và là vùng nhớ trống do người gọi cấp.
     unsafe { out_stream.write(stream) };
     Ok(())
+}
+
+/// # Safety
+///
+/// `pointer` là NULL hoặc trỏ tới `length` byte còn sống suốt thời gian dùng kết quả.
+unsafe fn bytes_at<'a>(pointer: *const u8, length: i64, name: &str) -> Result<&'a [u8]> {
+    let length = usize::try_from(length)
+        .map_err(|_| EngineError::internal(format!("độ dài {name} bị âm")))?;
+    match (pointer.is_null(), length) {
+        (_, 0) => Ok(&[]),
+        (true, _) => Err(EngineError::internal(format!("con trỏ {name} là NULL"))),
+        // SAFETY: pointer khác NULL và có đúng length byte theo điều kiện của hàm.
+        (false, _) => Ok(unsafe { slice::from_raw_parts(pointer, length) }),
+    }
 }
 
 /// Chuyển quyền sở hữu mọi luồng đầu vào, đặt release của struct phía JVM thành NULL.
@@ -193,6 +218,126 @@ unsafe fn take_inputs(info: &SparkEngineOpenInfo) -> Result<Vec<FFI_ArrowArraySt
     match missing {
         Some(index) => Err(EngineError::internal(format!("đầu vào {index} là NULL"))),
         None => Ok(streams),
+    }
+}
+
+/// Lấy thêm một tham chiếu tới từng bảng, nên JVM được giải phóng bảng ngay sau khi open trả về.
+///
+/// # Safety
+///
+/// `info.tables` phải trỏ tới `info.n_tables` handle, mỗi handle là 0 hoặc bảng chưa giải phóng.
+unsafe fn take_tables(info: &SparkEngineOpenInfo) -> Result<Vec<Arc<JoinTable>>> {
+    let count =
+        usize::try_from(info.n_tables).map_err(|_| EngineError::internal("số bảng bị âm"))?;
+    if count > 0 && info.tables.is_null() {
+        return Err(EngineError::internal("con trỏ mảng bảng là NULL"));
+    }
+    (0..count)
+        .map(|index| {
+            // SAFETY: index nằm trong mảng có n_tables phần tử.
+            let handle = unsafe { *info.tables.add(index) };
+            if handle == 0 {
+                return Err(EngineError::internal(format!("bảng {index} là handle 0")));
+            }
+            let pointer = handle as usize as *const JoinTable;
+            // SAFETY: handle từ Arc::into_raw và chưa giải phóng nên Arc còn sống.
+            unsafe {
+                Arc::increment_strong_count(pointer);
+                Ok(Arc::from_raw(pointer))
+            }
+        })
+        .collect()
+}
+
+/// # Safety
+///
+/// Các con trỏ là NULL hoặc hợp lệ theo mô tả trong `engine.h`.
+#[no_mangle]
+pub unsafe extern "C" fn spark_engine_build_table(
+    definition: *const u8,
+    definition_length: i64,
+    task: i64,
+    input: *mut FFI_ArrowArrayStream,
+    out_handle: *mut i64,
+    error_sink: SparkEngineSink,
+    error_arg: i64,
+) -> i32 {
+    // SAFETY: các con trỏ được chuyển nguyên từ người gọi, cùng điều kiện an toàn.
+    let result =
+        catch(|| unsafe { build_table(definition, definition_length, task, input, out_handle) });
+    report(result, error_sink, error_arg)
+}
+
+/// # Safety
+///
+/// Như [`spark_engine_build_table`].
+unsafe fn build_table(
+    definition: *const u8,
+    definition_length: i64,
+    task: i64,
+    input: *mut FFI_ArrowArrayStream,
+    out_handle: *mut i64,
+) -> Result<()> {
+    if input.is_null() {
+        return Err(EngineError::internal("con trỏ đầu vào là NULL"));
+    }
+    // Phải nhận quyền sở hữu luồng trước khi làm việc khác có thể lỗi.
+    // SAFETY: con trỏ khác NULL trỏ tới luồng hợp lệ, from_raw để lại release NULL.
+    let input = unsafe { FFI_ArrowArrayStream::from_raw(input) };
+    if out_handle.is_null() {
+        return Err(EngineError::internal("con trỏ đầu ra là NULL"));
+    }
+    // SAFETY: definition có đúng definition_length byte trong suốt lời gọi.
+    let definition = unsafe { bytes_at(definition, definition_length, "định nghĩa bảng") }?;
+    let reader = ImportedReader::new(input).map_err(|error| EngineError::Input {
+        index: 0,
+        message: format!("không đọc được schema của bên dựng: {error}"),
+    })?;
+    // Hàm tính khoá có thể nhờ JVM
+    let _scope = host::TaskScope::enter(host::get()?, task);
+    let table = load_table(definition, Box::new(reader))?;
+    // SAFETY: out_handle khác NULL.
+    unsafe { out_handle.write(Arc::into_raw(table) as usize as i64) };
+    Ok(())
+}
+
+/// Giải mã định nghĩa rồi dựng bảng. Mọi lỗi đọc đầu vào đều thành `Input` số 0.
+fn load_table(definition: &[u8], input: InputReader) -> Result<Arc<JoinTable>> {
+    let definition = proto::JoinTable::decode(definition)
+        .map_err(|e| EngineError::internal(format!("không giải mã được JoinTable: {e}")))?;
+    if definition.version != crate::PLAN_VERSION {
+        return Err(EngineError::internal(format!(
+            "JoinTable phiên bản {} nhưng engine chỉ hiểu phiên bản {}",
+            definition.version,
+            crate::PLAN_VERSION
+        )));
+    }
+    let failed = Arc::new(Mutex::new(None));
+    let input = TrackedReader::new(input, Arc::clone(&failed));
+    let table = JoinTable::build(&definition, Box::new(input));
+    let failure = failed.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(message) = failure {
+        return Err(EngineError::Input { index: 0, message });
+    }
+    table.map(Arc::new)
+}
+
+/// # Safety
+///
+/// `handle` là 0 hoặc handle từ `spark_engine_build_table` chưa giải phóng.
+#[no_mangle]
+pub unsafe extern "C" fn spark_engine_free_table(handle: i64) {
+    if handle == 0 {
+        return;
+    }
+    let result = catch(|| {
+        let pointer = handle as usize as *const JoinTable;
+        // SAFETY: handle lấy từ Arc::into_raw và chỉ được giải phóng một lần.
+        drop(unsafe { Arc::from_raw(pointer) });
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("lỗi khi giải phóng bảng: {error}");
     }
 }
 
@@ -245,6 +390,26 @@ pub unsafe extern "C" fn spark_engine_metrics(handle: i64, sink: SparkEngineSink
     status(result)
 }
 
+/// # Safety
+///
+/// `handle` là 0 hoặc handle chưa đóng.
+#[no_mangle]
+pub unsafe extern "C" fn spark_engine_spill(handle: i64, bytes: i64) -> i32 {
+    let result = catch(|| {
+        // SAFETY: người gọi bảo đảm handle chưa đóng.
+        let execution = unsafe { execution_of(handle) }?;
+        execution.spill(usize::try_from(bytes).unwrap_or(0))
+    });
+    match result {
+        Ok(()) => 0,
+        // Luồng đầu ra sẽ báo lại lỗi này
+        Err(error) => {
+            log::warn!("không ghi bớt được dữ liệu ra đĩa: {error}");
+            FAILURE
+        }
+    }
+}
+
 /// Mã trả về của các hàm đọc, sink chỉ dùng cho dữ liệu nên lỗi được ghi log.
 fn status(result: Result<()>) -> i32 {
     match result {
@@ -268,6 +433,11 @@ fn collect_metrics(plan: &Arc<dyn ExecutionPlan>, operators: &mut Vec<proto::Ope
         output_rows: to_i64(metrics.output_rows()),
         output_batches: to_i64(batches),
         elapsed_nanos: to_i64(metrics.elapsed_compute()),
+        skipped_row_groups: to_i64(
+            metrics
+                .sum_by_name("skipped_row_groups")
+                .map(|value| value.as_usize()),
+        ),
     });
     for child in plan.children() {
         collect_metrics(child, operators);
@@ -296,13 +466,14 @@ pub unsafe extern "C" fn spark_engine_close(handle: i64) {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr;
     use std::sync::Once;
 
     use arrow::array::{
-        Array, ArrayData, ArrayRef, AsArray, BooleanArray, Int32Array, RecordBatch,
-        RecordBatchIterator, RecordBatchReader, StringArray,
+        Array, ArrayData, ArrayRef, AsArray, BinaryArray, BooleanArray, Int32Array, Int64Array,
+        RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray,
     };
     use arrow::buffer::{Buffer, OffsetBuffer};
     use arrow::datatypes::{DataType, Decimal128Type, Field, Int32Type, Schema, SchemaRef};
@@ -340,11 +511,164 @@ mod tests {
 
     unsafe extern "C" fn log_message(_level: i32, _message: *const u8, _length: i64) {}
 
+    thread_local! {
+        /// Nội dung file mà host giả cho đọc trên luồng này.
+        static FILE_BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Chỉ biết tên Test/Long có 5000 lần đổi, dài hơn buffer đầu tiên của engine.
+    unsafe extern "C" fn time_zone(
+        name: *const u8,
+        length: i64,
+        buffer: *mut u8,
+        capacity: i64,
+    ) -> i64 {
+        // SAFETY: engine truyền con trỏ và độ dài của cùng một chuỗi.
+        match unsafe { slice::from_raw_parts(name, length as usize) } {
+            b"Test/Long" => {}
+            b"Test/Broken" => return -2,
+            _ => return -1,
+        }
+        let rules = proto::TimeZoneRules {
+            transitions: (1..=5000).map(|i| i * 1_000_000).collect(),
+            offsets: (0..=5000).map(|i| (i % 2) * 3600).collect(),
+            repeats: false,
+        }
+        .encode_to_vec();
+        if rules.len() as i64 <= capacity {
+            // SAFETY: buffer có capacity byte, không chồng lên rules.
+            unsafe { buffer.copy_from_nonoverlapping(rules.as_ptr(), rules.len()) };
+        }
+        rules.len() as i64
+    }
+
+    unsafe extern "C" fn read_file(_task: i64, offset: i64, length: i64, buffer: *mut u8) -> i32 {
+        FILE_BYTES.with(|file| {
+            let file = file.borrow();
+            let start = offset as usize;
+            match file.get(start..start + length as usize) {
+                Some(data) => {
+                    // SAFETY: engine cấp buffer đủ length byte, không chồng lên dữ liệu nguồn.
+                    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buffer, data.len()) };
+                    0
+                }
+                None => 1,
+            }
+        })
+    }
+
+    unsafe extern "C" fn spill_file(_task: i64, _buffer: *mut u8, _capacity: i64) -> i64 {
+        -1
+    }
+
+    /// Biểu thức mà host giả báo lỗi ở giá trị 20, biểu thức khác thì trả lại đối số.
+    const FAILING_EXPRESSION: u32 = 77;
+
+    unsafe extern "C" fn evaluate(
+        _task: i64,
+        expression: i64,
+        arguments: *mut FFI_ArrowArray,
+        result: *mut FFI_ArrowArray,
+    ) -> i64 {
+        // SAFETY: hai con trỏ của engine còn sống suốt lời gọi.
+        let input = unsafe { ptr::replace(arguments, FFI_ArrowArray::empty()) };
+        let column = stream::import_column(input, &DataType::Int32).unwrap();
+        let mut values = column.as_primitive::<Int32Type>().iter();
+        if expression == i64::from(FAILING_EXPRESSION) {
+            if let Some(row) = values.position(|value| value == Some(20)) {
+                return row as i64;
+            }
+        }
+        let output = stream::export_columns(std::slice::from_ref(&column), column.len()).unwrap();
+        // SAFETY: như trên, result đang là struct rỗng nên không cần huỷ.
+        unsafe { result.write(output) };
+        -1
+    }
+
+    thread_local! {
+        /// Tổng từng nhóm của các bảng mà host giả giữ.
+        static SUMS: RefCell<HashMap<i64, Vec<i64>>> = RefCell::new(HashMap::new());
+    }
+
+    /// Cộng giá trị INT hoặc tổng dạng BINARY 8 byte, báo lỗi ở giá trị 20.
+    unsafe extern "C" fn aggregate_update(
+        _task: i64,
+        _expression: i64,
+        state: i64,
+        merge: i32,
+        arguments: *mut FFI_ArrowArray,
+        bytes: *mut i64,
+    ) -> i64 {
+        // SAFETY: con trỏ của engine còn sống suốt lời gọi.
+        let input = unsafe { ptr::replace(arguments, FFI_ArrowArray::empty()) };
+        let value_type = if merge == 0 {
+            DataType::Int32
+        } else {
+            DataType::Binary
+        };
+        let columns = stream::import_columns(input, &[DataType::Int32, value_type]).unwrap();
+        let groups = columns[0].as_primitive::<Int32Type>().values();
+        SUMS.with(|sums| {
+            let mut sums = sums.borrow_mut();
+            let sums = sums.entry(state).or_default();
+            for (row, &group) in groups.iter().enumerate() {
+                let group = group as usize;
+                if sums.len() <= group {
+                    sums.resize(group + 1, 0);
+                }
+                let value = if merge == 0 {
+                    i64::from(columns[1].as_primitive::<Int32Type>().value(row))
+                } else {
+                    let buffer = columns[1].as_binary::<i32>().value(row);
+                    i64::from_le_bytes(buffer.try_into().unwrap())
+                };
+                if merge == 0 && value == 20 {
+                    return row as i64;
+                }
+                sums[group] += value;
+            }
+            // SAFETY: như trên.
+            unsafe { bytes.write(sums.len() as i64 * 100) };
+            -1
+        })
+    }
+
+    unsafe extern "C" fn aggregate_finish(
+        _task: i64,
+        _expression: i64,
+        state: i64,
+        groups: i64,
+        evaluate: i32,
+        result: *mut FFI_ArrowArray,
+    ) -> i64 {
+        let mut sums = SUMS
+            .with(|sums| sums.borrow_mut().remove(&state))
+            .unwrap_or_default();
+        sums.resize(groups as usize, 0);
+        let column: ArrayRef = if evaluate == 0 {
+            Arc::new(BinaryArray::from_iter_values(
+                sums.iter().map(|sum| sum.to_le_bytes()),
+            ))
+        } else {
+            Arc::new(Int64Array::from(sums))
+        };
+        let output = stream::export_columns(std::slice::from_ref(&column), column.len()).unwrap();
+        // SAFETY: result đang là struct rỗng nên không cần huỷ.
+        unsafe { result.write(output) };
+        -1
+    }
+
     const HOST: SparkEngineHost = SparkEngineHost {
         is_cancelled: Some(is_cancelled),
         acquire_memory: Some(acquire_memory),
         release_memory: Some(release_memory),
         log: Some(log_message),
+        read_file: Some(read_file),
+        time_zone: Some(time_zone),
+        spill_file: Some(spill_file),
+        evaluate: Some(evaluate),
+        aggregate_update: Some(aggregate_update),
+        aggregate_finish: Some(aggregate_finish),
     };
 
     fn ensure_init() {
@@ -399,7 +723,7 @@ mod tests {
             .enumerate()
             .map(|(index, data_type)| proto::Field {
                 name: format!("c{index}"),
-                r#type: Some(*data_type),
+                r#type: Some(data_type.clone()),
                 nullable: true,
             })
             .collect();
@@ -429,6 +753,7 @@ mod tests {
             root: Some(root),
             session_time_zone: "UTC".to_string(),
             batch_size: 1024,
+            ..Default::default()
         }
         .encode_to_vec()
     }
@@ -476,6 +801,15 @@ mod tests {
         source: &mut FFI_ArrowArrayStream,
         task: i64,
     ) -> Result<(i64, FFI_ArrowArrayStream), ErrorKind> {
+        open_with(plan, source, task, &[])
+    }
+
+    fn open_with(
+        plan: &[u8],
+        source: &mut FFI_ArrowArrayStream,
+        task: i64,
+        tables: &[i64],
+    ) -> Result<(i64, FFI_ArrowArrayStream), ErrorKind> {
         ensure_init();
         take_sink();
         let mut inputs = [ptr::from_mut(source)];
@@ -486,6 +820,10 @@ mod tests {
             n_inputs: 1,
             task,
             partition: 0,
+            split: ptr::null(),
+            split_length: 0,
+            tables: tables.as_ptr(),
+            n_tables: tables.len() as i64,
         };
         let mut handle = 0;
         let mut output = FFI_ArrowArrayStream::empty();
@@ -515,7 +853,7 @@ mod tests {
         // SAFETY: HOST và sink hợp lệ.
         assert_ne!(unsafe { spark_engine_init(&HOST, Some(sink), 0) }, 0);
         assert!(matches!(take_error(), ErrorKind::Internal(_)));
-        assert_eq!(spark_engine_abi_version(), 1);
+        assert_eq!(spark_engine_abi_version(), 8);
     }
 
     #[test]
@@ -533,15 +871,23 @@ mod tests {
         close(handle);
     }
 
+    /// Số thứ tự luồng đầu vào bị lỗi, thông điệp phải khác rỗng.
+    fn failed_input(error: &ErrorKind) -> Option<u32> {
+        match error {
+            ErrorKind::Input(input) if !input.message.is_empty() => Some(input.index),
+            _ => None,
+        }
+    }
+
     fn filter_project_plan() -> Vec<u8> {
         let boolean = primitive(PrimitiveType::Boolean);
         let int = primitive(PrimitiveType::Int);
-        let types = [boolean, int];
+        let types = [boolean.clone(), int.clone()];
         let filter = OperatorKind::Filter(proto::Filter {
             condition: Some(column(0, boolean)),
         });
         let project = OperatorKind::Project(proto::Project {
-            expressions: vec![column(1, int)],
+            expressions: vec![column(1, int.clone())],
         });
         let filter = operator(filter, vec![input(&types)], &types);
         encode(operator(project, vec![filter], &[int]))
@@ -557,6 +903,48 @@ mod tests {
             ])),
             Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
         ]))
+    }
+
+    fn host_call_plan(id: u32) -> Vec<u8> {
+        let int = primitive(PrimitiveType::Int);
+        let types = [primitive(PrimitiveType::Boolean), int.clone()];
+        let call = proto::Expression {
+            id,
+            r#type: Some(int.clone()),
+            kind: Some(proto::expression::Kind::HostCall(proto::HostCall {
+                args: vec![column(1, int.clone())],
+            })),
+        };
+        let project = OperatorKind::Project(proto::Project {
+            expressions: vec![call],
+        });
+        encode(operator(project, vec![input(&types)], &[int]))
+    }
+
+    #[test]
+    fn bieu_thuc_nho_host_tinh() {
+        let (handle, stream) = open_one(&host_call_plan(50), &mut filter_source(), 1).unwrap();
+        let output = read_all(stream);
+        assert_eq!(
+            output[0].column(0).as_primitive::<Int32Type>().values(),
+            &[10, 20, 30, 40]
+        );
+        close(handle);
+
+        let plan = host_call_plan(FAILING_EXPRESSION);
+        let (handle, stream) = open_one(&plan, &mut filter_source(), 1).unwrap();
+        // Dòng trước dòng lỗi vẫn được trả ra
+        let mut output = reader(stream);
+        let first = output.next().unwrap().unwrap();
+        assert_eq!(first.num_rows(), 1);
+        assert!(output.next().unwrap().is_err());
+        match last_error(handle) {
+            Some(ErrorKind::Expression(error)) => {
+                assert_eq!(error.expression_id, FAILING_EXPRESSION);
+            }
+            other => panic!("lỗi lạ: {other:?}"),
+        }
+        close(handle);
     }
 
     #[test]
@@ -633,6 +1021,16 @@ mod tests {
     }
 
     #[test]
+    fn null_trong_cot_ghi_khong_null_van_di_qua() {
+        let batch = batch_of(vec![Arc::new(Int32Array::from(vec![Some(1), None]))]);
+        let declared = Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, false)]));
+        let mut source = source(declared, vec![Ok(batch.clone())]);
+        let (handle, stream) = open_one(&int_plan(), &mut source, 1).unwrap();
+        assert_eq!(read_all(stream), [batch]);
+        close(handle);
+    }
+
+    #[test]
     fn batch_khong_cot_giu_so_dong() {
         let project = OperatorKind::Project(proto::Project {
             expressions: vec![],
@@ -659,8 +1057,7 @@ mod tests {
         assert_eq!(output.next().unwrap().unwrap(), batch);
         assert!(output.next().unwrap().is_err());
         assert!(output.next().unwrap().is_err());
-        let expected = ErrorKind::Input(proto::InputError { index: 0 });
-        assert_eq!(last_error(handle), Some(expected));
+        assert_eq!(last_error(handle).as_ref().and_then(failed_input), Some(0));
         close(handle);
     }
 
@@ -685,7 +1082,8 @@ mod tests {
         ensure_init();
         // Panic không đi qua được callback C của Arrow, nên đưa reader Rust thẳng vào.
         let source = PanicReader(schema_of(&[DataType::Int32]));
-        let (execution, stream) = stream::start(&int_plan(), vec![Box::new(source)], 1).unwrap();
+        let (execution, stream) =
+            stream::start(&int_plan(), vec![Box::new(source)], 1, None, vec![], 0).unwrap();
         let handle = into_handle(execution);
         let mut output = reader(stream);
         assert!(output.next().unwrap().is_err());
@@ -809,8 +1207,74 @@ mod tests {
             schema_fails: true,
         });
         let error = open_one(&int_plan(), &mut source, 1).unwrap_err();
-        assert_eq!(error, ErrorKind::Input(proto::InputError { index: 0 }));
+        assert_eq!(failed_input(&error), Some(0));
         assert!(source.release.is_none());
+    }
+
+    fn scan_plan() -> Vec<u8> {
+        let kind = OperatorKind::ParquetScan(proto::ParquetScan {
+            file_columns: 1,
+            case_sensitive: true,
+            ..Default::default()
+        });
+        encode(operator(kind, vec![], &[primitive(PrimitiveType::Int)]))
+    }
+
+    /// Gọi `spark_engine_open` không có đầu vào, chỉ có FileSplit.
+    fn open_scan(plan: &[u8], file: Vec<u8>) -> Result<(i64, FFI_ArrowArrayStream), ErrorKind> {
+        ensure_init();
+        take_sink();
+        let split = proto::FileSplit {
+            compression: 0,
+            path: "test.parquet".to_string(),
+            file_size: file.len() as i64,
+            start: 0,
+            length: file.len() as i64,
+            partition_values: vec![],
+        }
+        .encode_to_vec();
+        FILE_BYTES.with(|cell| *cell.borrow_mut() = file);
+        let info = SparkEngineOpenInfo {
+            plan: plan.as_ptr(),
+            plan_length: plan.len() as i64,
+            inputs: ptr::null_mut(),
+            n_inputs: 0,
+            task: 1,
+            partition: 0,
+            split: split.as_ptr(),
+            split_length: split.len() as i64,
+            tables: ptr::null(),
+            n_tables: 0,
+        };
+        let mut handle = 0;
+        let mut output = FFI_ArrowArrayStream::empty();
+        // SAFETY: mọi con trỏ trỏ tới biến cục bộ còn sống.
+        let status = unsafe { spark_engine_open(&info, &mut handle, &mut output, Some(sink), 0) };
+        if status == 0 {
+            Ok((handle, output))
+        } else {
+            Err(take_error())
+        }
+    }
+
+    #[test]
+    fn doc_parquet_qua_read_file_cua_host() {
+        let batch = int_batch(vec![1, 2, 3]);
+        let mut file = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let (handle, stream) = open_scan(&scan_plan(), file.clone()).unwrap();
+        assert_eq!(read_all(stream), [batch]);
+        close(handle);
+
+        let error = open_scan(&scan_plan(), vec![0; 20]).unwrap_err();
+        assert!(matches!(error, ErrorKind::File(_)));
+        // Kế hoạch không có ParquetScan thì không được kèm FileSplit.
+        let error = open_scan(&int_plan(), file).unwrap_err();
+        assert!(matches!(error, ErrorKind::Internal(_)));
     }
 
     #[test]
@@ -862,5 +1326,252 @@ mod tests {
             &[5, -7]
         );
         close(handle);
+    }
+
+    #[test]
+    fn hoi_mui_gio_qua_host() {
+        ensure_init();
+        for _ in 0..2 {
+            let zone = host::time_zone("Test/Long").unwrap().unwrap();
+            assert_eq!(zone.offset_at(1_500_000), 3600);
+            assert_eq!(zone.offset_at(i64::MAX), 0);
+            assert!(host::time_zone("Sai/Ten").unwrap().is_none());
+        }
+        assert!(host::time_zone("Test/Broken").is_err());
+    }
+
+    fn table_definition() -> Vec<u8> {
+        let int = primitive(PrimitiveType::Int);
+        proto::JoinTable {
+            version: crate::PLAN_VERSION,
+            session_time_zone: "UTC".to_string(),
+            output: vec![proto::Field {
+                name: "c0".to_string(),
+                r#type: Some(int.clone()),
+                nullable: true,
+            }],
+            keys: vec![column(0, int)],
+            time_zone_rules: None,
+            known_empty: false,
+            has_null_key: false,
+        }
+        .encode_to_vec()
+    }
+
+    /// Nối INNER đầu vào với bảng số 0 theo cột INT duy nhất.
+    fn join_plan() -> Vec<u8> {
+        let int = primitive(PrimitiveType::Int);
+        let join = OperatorKind::HashJoin(proto::HashJoin {
+            r#type: proto::hash_join::Type::Inner.into(),
+            table: 0,
+            keys: vec![column(0, int.clone())],
+            build_first: false,
+            condition: None,
+            null_aware: false,
+            single_error_id: None,
+            build_matched: false,
+        });
+        encode(operator(
+            join,
+            vec![input(std::slice::from_ref(&int))],
+            &[int.clone(), int],
+        ))
+    }
+
+    fn build_one(definition: &[u8], source: &mut FFI_ArrowArrayStream) -> Result<i64, ErrorKind> {
+        ensure_init();
+        take_sink();
+        let mut handle = 0;
+        // SAFETY: mọi con trỏ trỏ tới biến còn sống.
+        let status = unsafe {
+            spark_engine_build_table(
+                definition.as_ptr(),
+                definition.len() as i64,
+                0,
+                source,
+                &mut handle,
+                Some(sink),
+                0,
+            )
+        };
+        if status == 0 {
+            Ok(handle)
+        } else {
+            assert_eq!(handle, 0);
+            Err(take_error())
+        }
+    }
+
+    fn free_table(handle: i64) {
+        // SAFETY: mỗi bảng chỉ được giải phóng một lần trong test.
+        unsafe { spark_engine_free_table(handle) };
+    }
+
+    fn info_with_tables(tables: *const i64, n_tables: i64) -> SparkEngineOpenInfo {
+        SparkEngineOpenInfo {
+            plan: ptr::null(),
+            plan_length: 0,
+            inputs: ptr::null_mut(),
+            n_inputs: 0,
+            task: 1,
+            partition: 0,
+            split: ptr::null(),
+            split_length: 0,
+            tables,
+            n_tables,
+        }
+    }
+
+    #[test]
+    fn bang_dung_chung_va_giai_phong_khi_lan_chay_con_mo() {
+        let mut build = int_source(vec![2, 3, 3]);
+        let table = build_one(&table_definition(), &mut build).unwrap();
+        assert!(build.release.is_none());
+
+        let plan = join_plan();
+        let (first, first_stream) =
+            open_with(&plan, &mut int_source(vec![1, 2, 3]), 1, &[table]).unwrap();
+        let (second, second_stream) =
+            open_with(&plan, &mut int_source(vec![3]), 2, &[table]).unwrap();
+        free_table(table);
+
+        for (stream, expected) in [(first_stream, vec![2, 3, 3]), (second_stream, vec![3, 3])] {
+            let output = read_all(stream);
+            for index in 0..2 {
+                let values: Vec<i32> = output
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(index)
+                            .as_primitive::<Int32Type>()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                assert_eq!(values, expected);
+            }
+        }
+        close(first);
+        close(second);
+    }
+
+    #[test]
+    fn lan_chay_giu_them_tham_chieu_toi_bang() {
+        let table = build_one(&table_definition(), &mut int_source(vec![1])).unwrap();
+        let handles = [table, table];
+        // SAFETY: mảng có 2 handle của bảng còn sống.
+        let tables = unsafe { take_tables(&info_with_tables(handles.as_ptr(), 2)) }.unwrap();
+        assert_eq!(Arc::strong_count(&tables[0]), 3);
+        free_table(table);
+        assert_eq!(Arc::strong_count(&tables[0]), 2);
+    }
+
+    #[test]
+    fn mang_bang_sai_bi_tu_choi() {
+        let zero = [0_i64];
+        for info in [
+            info_with_tables(ptr::null(), 1),
+            info_with_tables(ptr::null(), -1),
+            info_with_tables(zero.as_ptr(), 1),
+        ] {
+            // SAFETY: các trường hợp chỉ có NULL, số âm và handle 0.
+            let result = unsafe { take_tables(&info) };
+            assert!(matches!(result, Err(EngineError::Internal(_))));
+        }
+        let mut source = int_source(vec![1]);
+        let error = open_with(&join_plan(), &mut source, 1, &zero).unwrap_err();
+        assert!(matches!(error, ErrorKind::Internal(_)));
+        assert!(source.release.is_none());
+        free_table(0);
+    }
+
+    #[test]
+    fn dung_bang_voi_con_tro_null_va_byte_rac_bi_tu_choi() {
+        ensure_init();
+        take_sink();
+        let definition = table_definition();
+        let length = definition.len() as i64;
+        let mut handle = 0;
+        // SAFETY: input NULL là trường hợp cần kiểm tra, các con trỏ khác hợp lệ.
+        let status = unsafe {
+            spark_engine_build_table(
+                definition.as_ptr(),
+                length,
+                0,
+                ptr::null_mut(),
+                &mut handle,
+                Some(sink),
+                0,
+            )
+        };
+        assert_ne!(status, 0);
+        assert!(matches!(take_error(), ErrorKind::Internal(_)));
+
+        let mut source = int_source(vec![1]);
+        // SAFETY: out_handle NULL là trường hợp cần kiểm tra.
+        let status = unsafe {
+            spark_engine_build_table(
+                definition.as_ptr(),
+                length,
+                0,
+                &mut source,
+                ptr::null_mut(),
+                Some(sink),
+                0,
+            )
+        };
+        assert_ne!(status, 0);
+        assert!(matches!(take_error(), ErrorKind::Internal(_)));
+        assert!(source.release.is_none());
+
+        let mut source = int_source(vec![1]);
+        // SAFETY: definition NULL là trường hợp cần kiểm tra.
+        let status = unsafe {
+            spark_engine_build_table(ptr::null(), 1, 0, &mut source, &mut handle, Some(sink), 0)
+        };
+        assert_ne!(status, 0);
+        assert!(matches!(take_error(), ErrorKind::Internal(_)));
+        assert!(source.release.is_none());
+
+        let mut source = int_source(vec![1]);
+        let error = build_one(&[0xff, 0xff, 0xff], &mut source).unwrap_err();
+        assert!(matches!(error, ErrorKind::Internal(_)));
+        assert!(source.release.is_none());
+    }
+
+    #[test]
+    fn loi_doc_ben_dung_bao_dau_vao_0() {
+        let batch = int_batch(vec![1]);
+        let items = vec![
+            Ok(batch.clone()),
+            Err(ArrowError::ComputeError("hỏng".to_string())),
+        ];
+        let mut broken = source(batch.schema(), items);
+        let error = build_one(&table_definition(), &mut broken).unwrap_err();
+        assert_eq!(failed_input(&error), Some(0));
+        assert!(broken.release.is_none());
+
+        let mut broken = raw_stream(RawSource {
+            schema: schema_of(&[DataType::Int32]),
+            data: None,
+            schema_fails: true,
+        });
+        let error = build_one(&table_definition(), &mut broken).unwrap_err();
+        assert_eq!(failed_input(&error), Some(0));
+        assert!(broken.release.is_none());
+    }
+
+    #[test]
+    fn panic_khi_dung_bang_thanh_loi_internal() {
+        ensure_init();
+        take_sink();
+        // Panic không đi qua được callback C của Arrow, nên đưa reader Rust thẳng vào.
+        let source = PanicReader(schema_of(&[DataType::Int32]));
+        let result = catch(|| load_table(&table_definition(), Box::new(source)).map(drop));
+        assert_ne!(report(result, Some(sink), 0), 0);
+        match take_error() {
+            ErrorKind::Internal(message) => assert!(message.contains("reader hỏng")),
+            other => panic!("lỗi không đúng: {other:?}"),
+        }
     }
 }

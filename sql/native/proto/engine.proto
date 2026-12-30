@@ -29,6 +29,19 @@ message PlanFragment {
   string session_time_zone = 3;
   // Số dòng tối đa của mỗi batch đầu ra.
   uint32 batch_size = 4;
+  // Chỉ có khi kế hoạch cần múi giờ của phiên.
+  TimeZoneRules time_zone_rules = 5;
+}
+
+// Quy tắc múi giờ lấy từ Java ở driver, để hai bên luôn dùng cùng một bộ dữ liệu múi giờ.
+message TimeZoneRules {
+  // Giây UTC của từng lần đổi, tăng dần.
+  repeated sint64 transitions = 1;
+  // Chênh lệch giây so với UTC. Phần tử đầu dùng trước lần đổi đầu, phần tử i + 1 từ lần đổi i.
+  repeated sint32 offsets = 2;
+  // Múi giờ đổi giờ hằng năm. Sau lần đổi cuối thì lùi thời điểm theo chu kỳ 400 năm
+  // cho tới khi rơi vào khoảng đã liệt kê.
+  bool repeats = 3;
 }
 
 message Operator {
@@ -39,9 +52,425 @@ message Operator {
     Input input = 10;
     Project project = 11;
     Filter filter = 12;
+    ParquetScan parquet_scan = 13;
+    HashAggregate hash_aggregate = 14;
+    HashJoin hash_join = 15;
+    Expand expand = 16;
+    Sort sort = 17;
+    Limit limit = 18;
+    SortMergeJoin sort_merge_join = 19;
+    ShuffledHashJoin shuffled_hash_join = 20;
+    ShuffleWrite shuffle_write = 21;
+    Window window = 22;
+    WindowGroupLimit window_group_limit = 23;
+    Generate generate = 25;
+    CartesianProduct cartesian_product = 30;
+    Sample sample = 31;
+    RangeSource range_source = 32;
+    ParquetWrite parquet_write = 33;
+    TextScan text_scan = 34;
+    AsofJoin asof_join = 35;
+    UpdatingSessions updating_sessions = 38;
+    OrcScan orc_scan = 41;
+    TextWrite text_write = 42;
+    OrcWrite orc_write = 44;
+    AvroScan avro_scan = 45;
+    AvroWrite avro_write = 46;
   }
-  // Để dành cho đọc Parquet và tổng hợp băm.
-  reserved 13, 14;
+}
+
+message SortKey {
+  Expression expression = 1;
+  bool descending = 2;
+  bool nulls_first = 3;
+}
+
+// Sắp xếp ổn định trong một partition.
+message Sort {
+  repeated SortKey keys = 1;
+  // Có mặt thì chỉ cần chừng ấy dòng đầu.
+  optional uint64 rows = 2;
+  // Dòng null đổi chỗ lên đầu trước khi xếp, như radix sort của Spark.
+  bool swap_nulls = 3;
+}
+
+// Bỏ offset dòng đầu rồi trả tối đa rows dòng của partition.
+message Limit {
+  uint64 offset = 1;
+  optional uint64 rows = 2;
+}
+
+enum JoinType {
+  JOIN_TYPE_UNSPECIFIED = 0;
+  JOIN_INNER = 1;
+  JOIN_LEFT_OUTER = 2;
+  JOIN_RIGHT_OUTER = 3;
+  JOIN_FULL_OUTER = 4;
+  // Hai loại sau chỉ trả cột bên trái.
+  JOIN_LEFT_SEMI = 5;
+  JOIN_LEFT_ANTI = 6;
+  // Trả cột bên trái rồi một cột BOOLEAN không null.
+  JOIN_EXISTENCE = 7;
+}
+
+// Con thứ nhất là bên trái, con thứ hai là bên phải, mỗi bên đã xếp tăng dần theo khoá và null
+// đứng đầu.
+message SortMergeJoin {
+  JoinType type = 1;
+  repeated Expression left_keys = 2;
+  repeated Expression right_keys = 3;
+  // Cột đầu vào là mọi cột bên trái rồi tới mọi cột bên phải.
+  Expression condition = 4;
+}
+
+// Như SortMergeJoin nhưng hai bên không cần xếp. Bên dựng được đọc hết trước.
+message ShuffledHashJoin {
+  JoinType type = 1;
+  repeated Expression left_keys = 2;
+  repeated Expression right_keys = 3;
+  Expression condition = 4;
+  bool build_left = 5;
+  // Left single join: biểu thức tạo lỗi khi một dòng trái khớp hơn một dòng phải.
+  optional uint32 single_error_id = 6;
+}
+
+enum AsofDirection {
+  ASOF_DIRECTION_UNSPECIFIED = 0;
+  ASOF_DIRECTION_BACKWARD = 1;
+  ASOF_DIRECTION_FORWARD = 2;
+  ASOF_DIRECTION_NEAREST = 3;
+}
+
+enum AsofComparison {
+  ASOF_COMPARISON_UNSPECIFIED = 0;
+  ASOF_COMPARISON_GE = 1;
+  ASOF_COMPARISON_GT = 2;
+  ASOF_COMPARISON_LE = 3;
+  ASOF_COMPARISON_LT = 4;
+}
+
+message AsofJoin {
+  bool left_outer = 1;
+  repeated Expression left_keys = 2;
+  repeated Expression right_keys = 3;
+  AsofDirection direction = 4;
+  AsofComparison comparison = 5;
+  Expression left_as_of = 6;
+  Expression right_as_of = 7;
+  Expression as_of_condition = 8;
+  Expression condition = 9;
+}
+
+message UpdatingSessions {
+  repeated uint32 keys = 1;
+  uint32 session = 2;
+}
+
+// Chia dòng theo partition đích. output luôn là bốn cột: partition INT, payload BINARY,
+// checksum_xor LONG và checksum_sum LONG. payload là một thông điệp RecordBatch của Arrow IPC có
+// khung đầy đủ, không kèm schema.
+message ShuffleWrite {
+  uint32 partitions = 1;
+  // Không có thì mọi dòng về partition 0.
+  Expression partition_id = 2;
+  // Băm LONG của từng dòng. Hai cột checksum là XOR và tổng quay vòng của các băm trong payload,
+  // bằng 0 khi không có.
+  Expression row_hash = 3;
+  // Chia theo khoảng, khi đó không có partition_id.
+  RangeBounds range = 4;
+  // Dòng thứ k tính từ 1 về partition k % partitions, không có partition_id.
+  bool round_robin = 5;
+  // Sắp theo byte của cả dòng trước khi xoay vòng, để tính lại task vẫn chia y hệt.
+  bool sort_rows = 6;
+}
+
+// Partition đích là số dòng biên đứng trước hẳn khoá của dòng theo thứ tự của keys.
+message RangeBounds {
+  repeated SortKey keys = 1;
+  // Tăng dần hẳn, đúng partitions - 1 dòng.
+  repeated RangeBound bounds = 2;
+}
+
+message RangeBound {
+  // Một giá trị cho mỗi khoá, kiểu của khoá.
+  repeated Literal values = 1;
+}
+
+// Chế độ đổi lịch của một loại cột, theo LegacyBehaviorPolicy của Spark.
+enum RebaseMode {
+  REBASE_MODE_UNSPECIFIED = 0;
+  REBASE_MODE_EXCEPTION = 1;
+  REBASE_MODE_CORRECTED = 2;
+  REBASE_MODE_LEGACY = 3;
+}
+
+// Bảng của RebaseDateTime cho một múi giờ, tính bằng micro giây.
+message RebaseTable {
+  string zone = 1;
+  repeated sint64 switches = 2;
+  repeated sint64 diffs = 3;
+}
+
+message RebaseRead {
+  RebaseMode datetime_mode = 1;
+  RebaseMode int96_mode = 2;
+  sint64 last_switch_micros = 3;
+  // Chỉ có khi engine đã yêu cầu.
+  RebaseTable table = 4;
+}
+
+// Đọc một đoạn của một file Parquet. File cụ thể nằm trong FileSplit, truyền riêng lúc mở.
+// output gồm các cột đọc từ file rồi tới các cột phân vùng.
+message ParquetScan {
+  // Số cột đọc từ file, đứng đầu output. Tên cột trong output là tên cần tìm trong file.
+  uint32 file_columns = 1;
+  bool case_sensitive = 2;
+  // Nối bằng AND, chỉ để bỏ qua row group. Filter phía trên vẫn kiểm tra lại từng dòng.
+  repeated ColumnPredicate predicates = 3;
+  // File không do Spark ghi: true thì tin DATE và TIMESTAMP kiểu INT64 theo lịch mới.
+  bool trust_datetime = 4;
+  // Như trên, cho TIMESTAMP kiểu INT96.
+  bool trust_int96 = 5;
+  // Tên trường con của từng cột đọc từ file.
+  repeated ParquetField fields = 6;
+  // Spark dùng bộ đọc vector nên được nới kiểu.
+  bool widen = 20;
+  // Không đặt thì chỉ nhận file lịch mới.
+  RebaseRead rebase = 60;
+  // Được dùng bloom filter của file để bỏ row group.
+  bool bloom_filter = 40;
+  // File không có field ID nào thì để Spark báo lỗi.
+  bool require_field_ids = 41;
+}
+
+// Cách đọc CSV mỗi dòng một bản ghi.
+message CsvFormat {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    MODE_PERMISSIVE = 1;
+    MODE_DROP_MALFORMED = 2;
+    MODE_FAIL_FAST = 3;
+  }
+  uint32 delimiter = 1;
+  uint32 quote = 2;
+  uint32 escape = 3;
+  optional uint32 comment = 4;
+  bool header = 5;
+  bool ignore_leading = 6;
+  bool ignore_trailing = 7;
+  string null_value = 8;
+  string empty_value = 9;
+  string nan_value = 10;
+  string positive_inf = 11;
+  string negative_inf = 12;
+  Mode mode = 13;
+  // Tên mọi cột dữ liệu của file theo schema, không gồm cột bản ghi hỏng.
+  repeated string data_columns = 14;
+  // Vị trí trong data_columns của từng cột cần đọc, theo thứ tự đầu ra.
+  repeated uint32 columns = 15;
+  // Vị trí của cột bản ghi hỏng trong các cột đọc từ file.
+  optional uint32 corrupt_column = 16;
+  bool column_pruning = 17;
+  bool enforce_schema = 18;
+  bool case_sensitive = 19;
+  TimeZoneRules zone = 20;
+  uint32 max_columns = 21;
+  // Mẫu ngày giờ riêng, rỗng là không đặt.
+  string date_format = 22;
+  string timestamp_format = 23;
+  string timestamp_ntz_format = 24;
+}
+
+message ParquetField {
+  string name = 1;
+  // Con của STRUCT theo thứ tự; ARRAY có một con; MAP có hai con.
+  repeated ParquetField children = 2;
+  // Giá trị mặc định của cột ngoài cùng khi file không có cột.
+  Literal missing_value = 10;
+  // Trường NOT NULL, thiếu trong file thì để Spark báo lỗi.
+  bool required = 11;
+  // Chỉ có ở TIME.
+  optional uint32 time_precision = 12;
+  // VARIANT không shred, limit khác 0 thì kiểm tra như hàm dựng Variant, struct là lớp bọc của Spark.
+  bool variant = 30;
+  uint32 variant_limit = 31;
+  bool variant_struct = 32;
+  // Chỉ đặt khi Spark đọc theo field ID.
+  optional int32 field_id = 40;
+  // INTERVAL: không nới kiểu.
+  bool exact = 41;
+}
+
+// Đọc một đoạn file văn bản. File cụ thể nằm trong FileSplit.
+message TextScan {
+  // TEXT wholetext, CSV và JSON multiLine đọc nguyên file.
+  bool whole_file = 30;
+  // Đọc thử hết file trước khi trả dòng đầu vì Spark lọc sớm.
+  bool validate_first = 31;
+  // 0 không đặt, 1 UTF-8, 2 ISO-8859-1, 3 US-ASCII.
+  uint32 charset = 32;
+  uint32 file_columns = 1;
+  // Rỗng là xuống dòng mặc định.
+  bytes line_separator = 2;
+  oneof format {
+    TextFormat text = 10;
+    JsonFormat json = 11;
+    CsvFormat csv = 12;
+  }
+}
+
+// Một cột hoặc trường của bảng ORC.
+message OrcColumn {
+  string name = 1;
+  // STRING và BINARY cùng là Binary trong Arrow nên phải ghi riêng.
+  bool binary = 2;
+  // 0 kiểu khác, 1 TIMESTAMP, 2 TIMESTAMP_NTZ.
+  uint32 time = 3;
+  repeated OrcColumn children = 4;
+  // Giá trị của cột không có trong file, không đặt là null
+  Literal missing_value = 20;
+  // Cho phép file có số nguyên hoặc DECIMAL hẹp hơn
+  bool widen = 21;
+  // Cột nằm trong điều kiện lọc mà Spark đẩy xuống ORC
+  bool filtered = 22;
+}
+
+// Đọc một đoạn file ORC. File cụ thể nằm trong FileSplit.
+message OrcScan {
+  uint32 file_columns = 1;
+  bool case_sensitive = 2;
+  bool force_positional = 3;
+  // Các cột cần đọc từ file.
+  repeated OrcColumn columns = 4;
+  // Vị trí của từng cột cần đọc trong data_columns.
+  repeated uint32 data_indexes = 5;
+  // Mọi cột dữ liệu của bảng.
+  repeated OrcColumn data_columns = 6;
+  string jvm_time_zone = 7;
+  TimeZoneRules zone = 8;
+  // Nối với nhau bằng AND, dùng để bỏ stripe và row group
+  repeated ColumnPredicate predicates = 20;
+}
+
+// Một cột hoặc trường của bảng Avro.
+message AvroColumn {
+  // Phân biệt các kiểu Spark có cùng kiểu Arrow.
+  enum Kind {
+    KIND_PLAIN = 0;
+    KIND_BINARY = 1;
+    KIND_TEXT = 2;
+    KIND_TIME = 3;
+    KIND_YEAR_MONTH = 4;
+    KIND_DAY_TIME = 5;
+  }
+  string name = 1;
+  Kind kind = 2;
+  repeated AvroColumn children = 3;
+}
+
+// Đọc một đoạn file Avro. File cụ thể nằm trong FileSplit.
+message AvroScan {
+  uint32 file_columns = 1;
+  bool case_sensitive = 2;
+  bool ignore_extension = 3;
+  // Chế độ đổi lịch lúc đọc là CORRECTED.
+  bool rebase_corrected = 4;
+  // Giá trị đầu của phép băm Utf8, không có thì không đọc MAP.
+  optional int32 map_hash_seed = 5;
+  repeated AvroColumn columns = 6;
+  RebaseRead rebase = 60;
+}
+
+// Một nút của cây kiểu ORC, kind theo số của Type.Kind.
+message OrcWriteType {
+  uint32 kind = 1;
+  repeated string field_names = 2;
+  uint32 precision = 3;
+  uint32 scale = 4;
+  repeated OrcAttribute attributes = 5;
+  repeated OrcWriteType children = 6;
+}
+
+message OrcAttribute {
+  string key = 1;
+  string value = 2;
+}
+
+message OrcUserMetadata {
+  string name = 1;
+  bytes value = 2;
+}
+
+// Ghi file ORC, đầu ra như TextWrite.
+message OrcWrite {
+  repeated uint32 data_columns = 1;
+  repeated uint32 partition_columns = 2;
+  // 0 là không giới hạn.
+  uint64 max_records_per_file = 3;
+  // Số của CompressionKind trong orc_proto.
+  uint32 compression = 4;
+  uint64 compression_block_size = 5;
+  uint64 stripe_size = 6;
+  // 0 là không ghi chỉ mục dòng.
+  uint32 row_index_stride = 7;
+  // STRUCT gốc, mỗi con ứng với một cột dữ liệu.
+  OrcWriteType schema = 8;
+  repeated OrcUserMetadata metadata = 9;
+  string jvm_time_zone = 10;
+  // Chỉ có khi ghi TIMESTAMP.
+  TimeZoneRules zone = 11;
+  // Bảng đổi thời điểm sang lịch lai của Spark, micro giây. Rỗng khi múi giờ không đổi giờ.
+  repeated sint64 rebase_switches = 12;
+  repeated sint64 rebase_diffs = 13;
+}
+
+message TextFormat {}
+
+message JsonFormat {
+  // Tên từng cột đọc từ file và các trường con.
+  repeated ParquetField fields = 1;
+  optional uint32 corrupt_column = 2;
+  // 0 PERMISSIVE, 1 DROPMALFORMED, 2 FAILFAST.
+  uint32 mode = 3;
+  bool has_filters = 4;
+  // Mẫu ngày giờ riêng, rỗng là không đặt.
+  string date_format = 5;
+  string timestamp_format = 6;
+  string timestamp_ntz_format = 7;
+  TimeZoneRules zone = 8;
+}
+
+message ColumnPredicate {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    EQUAL = 1;
+    LESS_THAN = 2;
+    LESS_THAN_OR_EQUAL = 3;
+    GREATER_THAN = 4;
+    GREATER_THAN_OR_EQUAL = 5;
+    // Bằng một trong các giá trị.
+    IN = 6;
+    IS_NOT_NULL = 7;
+  }
+  // Vị trí trong các cột đọc từ file.
+  uint32 column = 1;
+  Op op = 2;
+  // Không có giá trị null. Rỗng với IS_NOT_NULL, đúng một phần tử với các phép so sánh.
+  repeated Literal values = 3;
+}
+
+// Một đoạn file mà một lần chạy phải đọc.
+message FileSplit {
+  // Chỉ để ghi log và báo lỗi. Rust đọc byte qua SparkEngineHost.read_file.
+  string path = 1;
+  int64 file_size = 2;
+  // Row group thuộc đoạn này khi điểm giữa của nó nằm trong [start, start + length).
+  int64 start = 3;
+  int64 length = 4;
+  // Theo thứ tự các cột phân vùng trong output.
+  repeated Literal partition_values = 5;
+  // Cách nén cả file: 0 không nén, 1 gzip, 2 zlib, 3 zstd, 4 bzip2, 5 snappy, 6 lz4.
+  uint32 compression = 10;
 }
 
 // Dữ liệu do JVM đưa vào qua luồng Arrow.
@@ -60,6 +489,292 @@ message Filter {
   Expression condition = 1;
 }
 
+// Nối với bảng băm dựng sẵn. children có đúng một con là bên quét. Kết quả theo thứ tự dòng
+// quét, rồi tới thứ tự các dòng cùng khoá trong bảng.
+message HashJoin {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    INNER = 1;
+    // Giữ mọi dòng bên quét, cột bên dựng là null khi không khớp.
+    OUTER = 2;
+    // Hai loại sau chỉ trả cột bên quét.
+    SEMI = 3;
+    ANTI = 4;
+    // Trả cột bên quét rồi một cột BOOLEAN không null.
+    EXISTENCE = 5;
+  }
+  Type type = 1;
+  // Vị trí trong mảng tables của SparkEngineOpenInfo.
+  uint32 table = 2;
+  // Khoá tính trên bên quét, cùng số lượng và kiểu với JoinTable.keys.
+  repeated Expression keys = 3;
+  // Cột bên dựng đứng trước cột bên quét trong output. Chỉ có nghĩa với INNER và OUTER.
+  bool build_first = 4;
+  // Điều kiện phụ. Cột đầu vào là mọi cột bên quét rồi tới mọi cột bên dựng.
+  Expression condition = 5;
+  // Anti join của NOT IN: khoá null bên quét bị loại, bên dựng có khoá null thì không dòng nào ra.
+  bool null_aware = 6;
+  // Subquery vô hướng: dòng quét khớp quá một dòng thì báo lỗi này. Chỉ đi với OUTER.
+  optional uint32 single_error_id = 7;
+  // Chỉ trả một dòng BINARY là tập dòng dựng đã khớp của partition.
+  bool build_matched = 8;
+}
+
+// Hai con là bên trái và bên phải, bên phải được đọc hết trước.
+message CartesianProduct {
+  Expression condition = 1;
+}
+
+// Định nghĩa bảng băm, truyền cho spark_engine_build_table.
+message JoinTable {
+  uint32 version = 1;
+  string session_time_zone = 2;
+  // Các cột của bên dựng.
+  repeated Field output = 3;
+  // Khoá tính trên các cột đó. Dòng có khoá null không bao giờ khớp.
+  repeated Expression keys = 4;
+  // Như PlanFragment.time_zone_rules, chỉ có khi khoá cần múi giờ.
+  TimeZoneRules time_zone_rules = 5;
+  // Spark biết trước bên dựng rỗng, khi đó INNER, SEMI và ANTI không tính khoá bên quét.
+  bool known_empty = 6;
+  // Bên dựng của NOT IN có khoá null, khi đó luồng dữ liệu không có dòng nào.
+  bool has_null_key = 7;
+}
+
+// Mỗi dòng vào cho ra một dòng với mỗi danh sách biểu thức, theo thứ tự danh sách.
+message Expand {
+  message Projection {
+    repeated Expression expressions = 1;
+  }
+  // Mỗi phần tử có đúng số cột của output.
+  repeated Projection projections = 1;
+  // true: các dòng ra xen kẽ đúng như Spark. false: được trả lần lượt từng danh sách cho cả
+  // batch, chỉ dùng khi phía trên trong cùng đoạn là HashAggregate.
+  bool keep_order = 2;
+}
+
+// Mỗi dòng vào sinh ra không, một hoặc nhiều dòng. output là các cột giữ lại, cột vị trí nếu có,
+// rồi các cột sinh ra.
+message Generate {
+  enum Form {
+    FORM_UNSPECIFIED = 0;
+    // explode trên ARRAY.
+    FORM_ELEMENTS = 1;
+    // explode trên MAP.
+    FORM_ENTRIES = 2;
+    // inline.
+    FORM_FIELDS = 3;
+    FORM_STACK = 4;
+    FORM_REPLICATE = 5;
+    FORM_JSON_TUPLE = 6;
+  }
+  Form form = 1;
+  // Một biểu thức ARRAY hoặc MAP. STACK: các giá trị. REPLICATE: số lần rồi các giá trị.
+  repeated Expression expressions = 2;
+  repeated uint32 required_columns = 3;
+  // Không sinh dòng nào thì vẫn trả một dòng null.
+  bool outer = 4;
+  // Thêm cột vị trí của posexplode.
+  bool position = 5;
+  uint32 stack_rows = 6;
+}
+
+// Đầu vào đã xếp theo partition_keys rồi order_keys. output là mọi cột vào rồi tới từng hàm.
+message Window {
+  repeated Expression partition_keys = 1;
+  repeated SortKey order_keys = 2;
+  repeated WindowCall calls = 3;
+}
+
+message WindowCall {
+  enum Function {
+    FUNCTION_UNSPECIFIED = 0;
+    ROW_NUMBER = 1;
+    RANK = 2;
+    DENSE_RANK = 3;
+    PERCENT_RANK = 4;
+    CUME_DIST = 5;
+    NTILE = 6;
+    LAG = 7;
+    LEAD = 8;
+    NTH_VALUE = 9;
+    FIRST_VALUE = 10;
+    LAST_VALUE = 11;
+    COUNT = 12;
+    SUM = 13;
+    MIN = 14;
+    MAX = 15;
+    AVG = 16;
+    CENTRAL_MOMENT = 17;
+    COVARIANCE = 18;
+    CORRELATION = 19;
+    MAX_BY = 20;
+    MIN_BY = 21;
+    INTERVAL_SUM = 22;
+    INTERVAL_AVG = 23;
+    COLLECT_LIST = 24;
+    COLLECT_SET = 25;
+    // offset bằng 1 khi cộng INTERVAL.
+    TRY_SUM = 26;
+    TRY_AVG_INTERVAL = 27;
+    BIT_AND = 28;
+    BIT_OR = 29;
+    BIT_XOR = 30;
+    COUNTER_DIFF = 60;
+    // Đối số là giá trị rồi khoá thứ tự.
+    INTERPOLATE_FFILL = 61;
+    INTERPOLATE_BFILL = 62;
+    INTERPOLATE_LINEAR = 63;
+    // JVM tính theo khung của từng dòng, args là các cột mà hàm đọc, expression_id là hàm.
+    HOST = 70;
+    // Như HOST nhưng khung là cả nhóm nên JVM gộp dần được.
+    HOST_GROUP = 71;
+  }
+  Function function = 1;
+  // LAG, LEAD: giá trị rồi tới giá trị mặc định nếu có. Hàm khác: các đối số.
+  repeated Expression args = 2;
+  // LAG, LEAD: độ lệch, dương là dòng sau. NTILE: số nhóm. NTH_VALUE: vị trí đếm từ 1.
+  sint64 offset = 3;
+  bool ignore_nulls = 4;
+  // Chỉ có ở NTH_VALUE, FIRST_VALUE, LAST_VALUE và các hàm gộp.
+  Frame frame = 5;
+  // SUM, AVG: ANSI báo lỗi khi tràn.
+  EvalMode mode = 6;
+  // Biểu thức báo lỗi tràn, như AggregateCall.expression_id.
+  uint32 expression_id = 7;
+}
+
+message Frame {
+  enum Unit {
+    UNIT_UNSPECIFIED = 0;
+    ROWS = 1;
+    RANGE = 2;
+  }
+  Unit unit = 1;
+  Bound lower = 2;
+  Bound upper = 3;
+}
+
+message Bound {
+  oneof kind {
+    bool unbounded = 1;
+    bool current_row = 2;
+    // Độ lệch so với dòng hiện tại, dương là dòng sau.
+    sint64 rows = 3;
+    RangeOffset offset = 4;
+  }
+}
+
+// Bớt dòng trước khi tính hạng: giữ mọi dòng có hạng không quá limit trong nhóm, có thể dư vài
+// dòng. Đầu vào đã xếp như Window.
+message WindowGroupLimit {
+  repeated Expression partition_keys = 1;
+  repeated SortKey order_keys = 2;
+  // ROW_NUMBER, RANK hoặc DENSE_RANK.
+  WindowCall.Function rank = 3;
+  uint32 limit = 4;
+}
+
+// Một bước gộp. output là các khoá rồi tới vùng đệm của từng hàm theo đúng Spark. Bước trả kết
+// quả có thêm Project phía trên để đổi vùng đệm thành giá trị.
+message HashAggregate {
+  // Rỗng nghĩa là không có GROUP BY, khi đó luôn trả đúng một dòng.
+  repeated Expression keys = 1;
+  repeated AggregateCall calls = 2;
+  // true: mỗi khoá ra đúng một lần. false: một khoá có thể ra nhiều lần, bước sau gộp lại.
+  bool unique_keys = 3;
+  // Đầu vào đã xếp theo khoá, nhóm mới tới thì trả nhóm cũ.
+  bool sorted_input = 4;
+}
+
+message AggregateCall {
+  enum Function {
+    FUNCTION_UNSPECIFIED = 0;
+    COUNT = 1;
+    SUM = 2;
+    MIN = 3;
+    MAX = 4;
+    AVG = 5;
+    FIRST = 6;
+    LAST = 7;
+    BIT_AND = 8;
+    BIT_OR = 9;
+    BIT_XOR = 10;
+    // Vùng đệm của phương sai, độ lệch chuẩn, skewness và kurtosis, theo bậc cao nhất.
+    CENTRAL_MOMENT_2 = 11;
+    CENTRAL_MOMENT_3 = 12;
+    CENTRAL_MOMENT_4 = 13;
+    COVARIANCE = 14;
+    CORRELATION = 15;
+    // Đối số là giá trị rồi tới thứ tự.
+    MAX_BY = 16;
+    MIN_BY = 17;
+    // Vùng đệm của regr_slope và regr_intercept, đối số là x rồi y.
+    REGRESSION = 18;
+    // Đối số là xxhash64 của giá trị, hoặc các cột đệm khi gộp.
+    APPROX_COUNT_DISTINCT = 19;
+    // Vùng đệm là một cột BINARY theo đúng định dạng của Spark.
+    COLLECT_LIST = 20;
+    COLLECT_SET = 21;
+    // Số lần xuất hiện của từng giá trị, cho percentile và mode.
+    COUNTED_VALUES = 22;
+    MODE_VALUES = 23;
+    TRY_SUM = 24;
+    TRY_AVG_INTERVAL = 25;
+    MODE_HASH = 35;
+    // hll_precision là số bin.
+    HISTOGRAM = 36;
+    // Đối số là giá trị, độ chính xác accuracy nằm ở hll_precision.
+    APPROX_PERCENTILE = 30;
+    // Đối số là giá trị của bitmap_bit_position trước khi đổi.
+    BITMAP_CONSTRUCT = 31;
+    BITMAP_OR = 32;
+    BITMAP_AND = 33;
+    BITMAP_XOR = 34;
+    // max_by, min_by lấy k giá trị, hll_precision mang k.
+    MAX_BY_K = 41;
+    MIN_BY_K = 42;
+    // Hợp các phần tử mảng, value_type là kiểu phần tử.
+    COLLECT_UNION = 43;
+    // JVM giữ vùng đệm, expression_id là hàm gộp. Đối số là các cột mà hàm đọc. Có value_type thì
+    // cột trả ra là kết quả kiểu đó, không có thì là vùng đệm BINARY.
+    HOST = 60;
+    // hll_precision là số byte của một phần tử: 4 là FLOAT, 8 là DOUBLE.
+    VECTOR_SUM = 50;
+    VECTOR_AVG = 51;
+    // hll_precision là số từ, expression_id là số hàm băm dịch trái 2 bit cộng phiên bản
+    BLOOM_FILTER = 70;
+    // hll_precision là số hàng dịch trái 24 bit cộng số cột, expression_id là hạt giống.
+    COUNT_MIN_SKETCH = 71;
+    // expression_id là bước gộp hai schema ở JVM.
+    SCHEMA_OF_VARIANT_AGG = 72;
+  }
+  Function function = 1;
+  // SUM trên số nguyên: LEGACY quay vòng, ANSI báo lỗi. SUM, AVG trên DECIMAL: ANSI báo lỗi của
+  // nhóm bị tràn lúc trả kết quả.
+  EvalMode mode = 2;
+  // COUNT nhận số đối số tuỳ ý. Tương quan, MAX_BY và MIN_BY nhận hai, hàm khác nhận một.
+  repeated Expression args = 3;
+  // Phép cộng có thể tràn của SUM trên số nguyên. Con gồm tổng hiện tại và giá trị mới.
+  uint32 expression_id = 4;
+  // Mệnh đề FILTER. Chỉ gộp, và chỉ tính đối số, ở dòng có điều kiện true.
+  Expression filter = 5;
+  // FIRST, LAST bỏ qua null.
+  bool ignore_nulls = 6;
+  // SUM, AVG trên DECIMAL: tổng trung gian được vượt precision, chỉ kiểm tra tràn ở cuối.
+  bool late_overflow = 7;
+  // args là các cột vùng đệm, gộp vùng đệm thay vì gộp dòng.
+  bool merge = 8;
+  // Số bit địa chỉ thanh ghi của HyperLogLog++, hoặc accuracy của APPROX_PERCENTILE.
+  uint32 hll_precision = 9;
+  // SUM, AVG trên INTERVAL ANSI: tràn luôn báo lỗi.
+  bool interval = 10;
+  // Kiểu giá trị nằm trong vùng đệm BINARY của COLLECT_LIST tới MODE_VALUES.
+  DataType value_type = 11;
+  // COLLECT_SET: Spark gộp cả tập một lần nên bảng băm chỉ nới theo cỡ của tập được gộp.
+  bool bulk_merge = 12;
+}
+
 message Field {
   string name = 1;
   DataType type = 2;
@@ -70,7 +785,24 @@ message DataType {
   oneof kind {
     PrimitiveType primitive = 1;
     DecimalType decimal = 2;
+    ArrayType array = 3;
+    MapType map = 4;
+    StructType struct = 5;
   }
+}
+
+message ArrayType {
+  DataType element = 1;
+}
+
+message MapType {
+  DataType key = 1;
+  DataType value = 2;
+}
+
+// Chỉ có kiểu của từng trường theo thứ tự, tên trường không ảnh hưởng tới phép tính.
+message StructType {
+  repeated DataType fields = 1;
 }
 
 enum PrimitiveType {
@@ -91,6 +823,10 @@ enum PrimitiveType {
   TIMESTAMP = 11;
   // Số micro giây, không gắn múi giờ.
   TIMESTAMP_NTZ = 12;
+  // INTERVAL ANSI là số tháng (i32) và số micro giây (i64), TIME là số nano giây trong ngày.
+  YEAR_MONTH_INTERVAL = 13;
+  DAY_TIME_INTERVAL = 14;
+  TIME = 15;
 }
 
 message DecimalType {
@@ -116,6 +852,49 @@ message Expression {
     Coalesce coalesce = 18;
     CaseWhen case_when = 19;
     Cast cast = 20;
+    ScalarFunction scalar_function = 21;
+    HigherOrder higher_order = 23;
+    BufferResult buffer_result = 24;
+    HllEstimate hll_estimate = 26;
+    HostCall host_call = 27;
+  }
+}
+
+// Biểu thức chưa có bản Rust. JVM tính từ các cột đối số, tìm biểu thức theo Expression.id.
+message HostCall {
+  repeated Expression args = 1;
+}
+
+// Ước lượng của approx_count_distinct, words là các cột đệm BIGINT.
+message HllEstimate {
+  repeated Expression words = 1;
+  uint32 precision = 2;
+}
+
+// Kết quả của hàm gộp tính từ vùng đệm BINARY đã gộp xong.
+message BufferResult {
+  enum Form {
+    FORM_UNSPECIFIED = 0;
+    FORM_COLLECT = 1;
+    FORM_LIST_AGG = 2;
+    FORM_PERCENTILE = 3;
+    FORM_MODE = 4;
+  }
+  Form form = 1;
+  Expression buffer = 2;
+  DataType value_type = 3;
+  bool sorted = 4;
+  bool descending = 5;
+  bool nulls_first = 6;
+  bytes delimiter = 7;
+  repeated double percentages = 8;
+  bool discrete = 9;
+  bool legacy = 10;
+  // WITHIN GROUP theo cột khác: phần tử là STRUCT gồm giá trị rồi các khoá.
+  repeated OrderKey order_keys = 11;
+  message OrderKey {
+    bool descending = 1;
+    bool nulls_first = 2;
   }
 }
 
@@ -129,6 +908,12 @@ message Literal {
     double double = 4;
     // STRING và BINARY giữ nguyên byte. DECIMAL là số nguyên bù hai, byte cao trước.
     bytes bytes = 5;
+    // Phần tử của ARRAY, trường của STRUCT. MAP có hai phần: danh sách khoá rồi danh sách giá trị.
+    Items items = 6;
+  }
+
+  message Items {
+    repeated Literal values = 1;
   }
 }
 
@@ -235,6 +1020,524 @@ message Cast {
   Expression child = 2;
 }
 
+// Hàm vô hướng. args đúng bằng children của biểu thức Spark, cùng thứ tự.
+message ScalarFunction {
+  enum Function {
+    FUNCTION_UNSPECIFIED = 0;
+    // Hàm chuỗi, từ 1 tới 99.
+    LENGTH = 1;
+    OCTET_LENGTH = 2;
+    UPPER = 3;
+    LOWER = 4;
+    TRIM = 5;
+    LTRIM = 6;
+    RTRIM = 7;
+    SUBSTRING = 8;
+    CONCAT = 9;
+    CONCAT_WS = 10;
+    LIKE = 11;
+    CONTAINS = 12;
+    STARTS_WITH = 13;
+    ENDS_WITH = 14;
+    REPLACE = 15;
+    LPAD = 16;
+    RPAD = 17;
+    INSTR = 18;
+    LOCATE = 19;
+    REPEAT = 20;
+    REVERSE = 21;
+    ASCII = 22;
+    SUBSTRING_INDEX = 23;
+    TRANSLATE = 24;
+    BIT_LENGTH = 25;
+    HEX = 26;
+    UNHEX = 27;
+    BASE64 = 28;
+    UNBASE64 = 29;
+    MD5 = 30;
+    SHA1 = 31;
+    SHA2 = 32;
+    CRC32 = 33;
+    LEVENSHTEIN = 34;
+    CHR = 35;
+    OVERLAY = 36;
+    SOUNDEX = 37;
+    FIND_IN_SET = 38;
+    STRING_SPACE = 39;
+    MURMUR3_HASH = 40;
+    XXHASH64 = 41;
+    // Hàm số, từ 100 tới 199.
+    ROUND = 100;
+    BROUND = 101;
+    CEIL = 102;
+    FLOOR = 103;
+    ROUND_CEIL = 104;
+    ROUND_FLOOR = 105;
+    SQRT = 106;
+    SIGNUM = 107;
+    GREATEST = 108;
+    LEAST = 109;
+    IS_NAN = 110;
+    NANVL = 111;
+    BIT_AND = 112;
+    BIT_OR = 113;
+    BIT_XOR = 114;
+    BIT_NOT = 115;
+    SHIFT_LEFT = 116;
+    SHIFT_RIGHT = 117;
+    SHIFT_RIGHT_UNSIGNED = 118;
+    // Hàm ngày, từ 200 tới 299.
+    YEAR = 200;
+    QUARTER = 201;
+    MONTH = 202;
+    DAY_OF_MONTH = 203;
+    DAY_OF_WEEK = 204;
+    WEEK_DAY = 205;
+    DAY_OF_YEAR = 206;
+    WEEK_OF_YEAR = 207;
+    LAST_DAY = 208;
+    DATE_ADD = 209;
+    DATE_SUB = 210;
+    DATE_DIFF = 211;
+    ADD_MONTHS = 212;
+    TRUNC_DATE = 213;
+    MAKE_DATE = 214;
+    NEXT_DAY = 215;
+    // Hàm thời gian, từ 300 tới 399.
+    HOUR = 300;
+    MINUTE = 301;
+    SECOND = 302;
+    SECOND_WITH_FRACTION = 303;
+    TRUNC_TIMESTAMP = 304;
+    UNIX_SECONDS = 305;
+    UNIX_MILLIS = 306;
+    UNIX_MICROS = 307;
+    SECONDS_TO_TIMESTAMP = 308;
+    MILLIS_TO_TIMESTAMP = 309;
+    MICROS_TO_TIMESTAMP = 310;
+    UNIX_DATE = 311;
+    DATE_FROM_UNIX_DATE = 312;
+    TIMESTAMP_ADD = 313;
+    TIMESTAMP_DIFF = 314;
+    MONTHS_BETWEEN = 315;
+    // Định dạng là hằng. Đầu vào của PARSE_TIMESTAMP là chuỗi.
+    PARSE_TIMESTAMP = 320;
+    TO_UNIX_TIMESTAMP = 321;
+    FROM_UNIXTIME = 322;
+    // INTERVAL ANSI, từ 330 tới 349.
+    INTERVAL_MULTIPLY = 330;
+    INTERVAL_DIVIDE = 331;
+    TIMESTAMP_ADD_INTERVAL = 332;
+    TIMESTAMP_ADD_MONTHS = 333;
+    SUBTRACT_TIMESTAMPS = 334;
+    SUBTRACT_DATES = 335;
+    MAKE_DT_INTERVAL = 336;
+    MAKE_YM_INTERVAL = 337;
+    INTERVAL_EXTRACT = 338;
+    INTERVAL_TO_STRING = 339;
+    // TIME, từ 350 tới 369.
+    TIME_FIELD = 350;
+    TIME_SECOND_FRACTION = 351;
+    MAKE_TIME = 352;
+    TIME_ADD_INTERVAL = 353;
+    SUBTRACT_TIMES = 354;
+    TIME_DIFF = 355;
+    TIME_TRUNC = 356;
+    TIME_TO_STRING = 357;
+
+    // Biểu thức do bộ tối ưu của Spark tự chèn và hàm lẻ, từ 400 tới 499.
+    NORMALIZE_NAN_AND_ZERO = 400;
+    UNSCALED_VALUE = 401;
+    // Chế độ ANSI báo lỗi khi vượt precision, LEGACY trả null.
+    MAKE_DECIMAL = 402;
+    // Số giá trị cần có nằm ở count. NaN được tính như null.
+    AT_LEAST_N_NON_NULLS = 403;
+    // Đối số là chuỗi, chuỗi ngăn cách và số thứ tự, số thứ tự là hằng khác 0.
+    SPLIT_PART = 404;
+    WIDTH_BUCKET = 406;
+    // Biểu thức chính quy, mẫu đã viết lại nằm ở pattern.
+    RLIKE = 430;
+    REGEXP_EXTRACT = 431;
+    // Chuỗi thay nằm ở escape, chỉ có chữ thường, $$ và ${n}.
+    REGEXP_REPLACE = 432;
+    // Phần tử thứ index của split, đếm từ 0, số âm đếm từ cuối. Giới hạn số phần nằm ở count.
+    SPLIT_ITEM = 433;
+    REGEXP_COUNT = 434;
+    // Đường dẫn JSON đã phân tích nằm ở pattern.
+    GET_JSON_OBJECT = 500;
+    URL_ENCODE = 501;
+    URL_DECODE = 502;
+    IS_VALID_UTF8 = 503;
+    MAKE_VALID_UTF8 = 504;
+    VALIDATE_UTF8 = 505;
+    TRY_VALIDATE_UTF8 = 506;
+    QUOTE = 507;
+    LUHN_CHECK = 508;
+    BASE32 = 509;
+    ENCODE = 510;
+    DECODE = 511;
+    BIN = 512;
+    ELT = 513;
+    CONV = 514;
+    FORMAT_NUMBER = 515;
+    // Quy tắc của từng múi giờ nằm ở zones.
+    FROM_UTC_TIMESTAMP = 600;
+    TO_UTC_TIMESTAMP = 601;
+    CONVERT_TIMEZONE = 602;
+    DAY_NAME = 603;
+    MONTH_NAME = 604;
+    // Mẫu đã viết lại nằm ở pattern.
+    REGEXP_INSTR = 520;
+    REGEXP_EXTRACT_ALL = 521;
+    // Đối số đầu là mẫu hằng.
+    FORMAT_STRING = 522;
+    BIT_COUNT = 620;
+    BIT_GET = 621;
+    RINT = 622;
+    DEGREES = 623;
+    RADIANS = 624;
+    FACTORIAL = 625;
+    LN = 626;
+    LOG2 = 627;
+    LOG10 = 628;
+    // Hàm toán theo fdlibm, từ 660 tới 689.
+    LOG1P = 660;
+    EXP = 661;
+    EXPM1 = 662;
+    POW = 663;
+    ASIN = 664;
+    ACOS = 665;
+    ATAN = 666;
+    ATAN2 = 667;
+    SINH = 668;
+    COSH = 669;
+    HYPOT = 670;
+    ASINH = 671;
+    ACOSH = 672;
+    ATANH = 673;
+    // Đối số là cơ số rồi giá trị.
+    LOGARITHM = 674;
+    // Tính theo vị trí dòng trong partition, chỉ dùng trong Project.
+    MONOTONICALLY_INCREASING_ID = 650;
+    SPARK_PARTITION_ID = 651;
+    RAND = 652;
+    RANDN = 653;
+    UNIFORM_INTEGRAL = 654;
+    UUID = 655;
+    // Dựng và lấy phần tử, từ 700 tới 719.
+    CREATE_ARRAY = 700;
+    // Đối số chỉ là các giá trị, không gồm tên trường.
+    CREATE_NAMED_STRUCT = 701;
+    // Thứ tự trường nằm ở index.
+    GET_STRUCT_FIELD = 702;
+    GET_ARRAY_STRUCT_FIELDS = 703;
+    GET_ARRAY_ITEM = 704;
+    // Chỉ cho ARRAY. element_at trên MAP gửi GET_MAP_VALUE.
+    ELEMENT_AT = 705;
+    GET_MAP_VALUE = 706;
+    // count bằng 1 là spark.sql.legacy.sizeOfNull.
+    SIZE = 707;
+    // Hàm trên MAP, từ 720 tới 749. unit là spark.sql.mapKeyDedupPolicy khi dựng MAP.
+    // count bằng 1 là chuẩn hoá mọi khoá số thực, như khi Spark chạy thông dịch.
+    CREATE_MAP = 720;
+    MAP_FROM_ARRAYS = 721;
+    MAP_FROM_ENTRIES = 722;
+    MAP_CONCAT = 723;
+    STRING_TO_MAP = 724;
+    MAP_KEYS = 725;
+    MAP_VALUES = 726;
+    MAP_ENTRIES = 727;
+    ARRAY_CONTAINS = 750;
+    ARRAY_POSITION = 751;
+    ARRAY_MIN = 752;
+    ARRAY_MAX = 753;
+    SORT_ARRAY = 754;
+    ARRAY_JOIN = 755;
+    ARRAY_SLICE = 756;
+    ARRAY_REVERSE = 757;
+    ARRAY_CONCAT = 758;
+    ARRAY_FLATTEN = 759;
+    ARRAY_REPEAT = 760;
+    ARRAY_REMOVE = 761;
+    ARRAY_INSERT = 762;
+    ARRAY_COMPACT = 763;
+    ARRAYS_ZIP = 764;
+    ARRAY_DISTINCT = 765;
+    ARRAY_UNION = 766;
+    ARRAY_INTERSECT = 767;
+    ARRAY_EXCEPT = 768;
+    ARRAYS_OVERLAP = 769;
+    MAP_SORT = 770;
+    // Trả mảng các cặp của khoá nhóm về lại MAP, giữ nguyên thứ tự.
+    ENTRIES_AS_MAP = 1390;
+    SPLIT = 850;
+    SPLIT_SQL = 851;
+    CONCAT_WS_ARRAY = 852;
+    // Bước INTERVAL gửi qua count (tháng), index (ngày), seed (micro giây).
+    SEQUENCE = 853;
+    JSON_ARRAY_LENGTH = 900;
+    JSON_OBJECT_KEYS = 901;
+    FROM_JSON = 902;
+    TO_JSON = 920;
+    // Mẫu viết hoa nằm ở pattern. to_number: ANSI báo lỗi, LEGACY là try_to_number.
+    TO_NUMBER = 930;
+    // count bằng 1 là kiểu cũ, để trống số 0.
+    TO_CHAR = 931;
+    // pattern là bảng loại ký tự, unit là bốn mã ký tự thay.
+    MASK = 932;
+    // count bằng 1 là ngoặc kiểu cũ.
+    NESTED_TO_STRING = 933;
+    // Vùng đệm của histogram_numeric.
+    HISTOGRAM_NUMERIC_RESULT = 1005;
+    // Hàm vô hướng bổ sung, từ 1050 tới 1099.
+    INIT_CAP = 1050;
+    // Đối số: chuỗi, chuỗi cần tìm, vị trí bắt đầu, lần khớp.
+    INSTR_OCCURRENCE = 1051;
+    TRIM_ARRAY = 1052;
+    XXH3_HASH64 = 1053;
+    XXH3_HASH128 = 1054;
+    JSON_TYPEOF = 1055;
+    // count bằng 1 là NULL ON NULL.
+    JSON_ARRAY = 1056;
+    // Hàm VARIANT, từ 1100 tới 1149.
+    // index bằng 1 là cho khoá trùng.
+    VARIANT_PARSE_JSON = 1100;
+    VARIANT_IS_NULL = 1101;
+    VARIANT_IS_VALID = 1102;
+    VARIANT_SCHEMA_OF = 1103;
+    VARIANT_TO_JSON = 1104;
+    // pattern là kiểu của giá trị, index bằng 1 là đường dẫn kiểu cũ.
+    VARIANT_INSERT = 1105;
+    VARIANT_SET = 1106;
+    VARIANT_DELETE = 1107;
+    VARIANT_PICK = 1108;
+    VARIANT_ARRAY_APPEND = 1109;
+    VARIANT_STRIP_NULLS = 1110;
+    // pattern là kiểu của đối số.
+    TO_VARIANT_OBJECT = 1111;
+    VARIANT_FROM_ARRAYS = 1112;
+    VARIANT_FROM_ENTRIES = 1113;
+    VARIANT_CANONICALIZE = 1114;
+    VARIANT_EXPLODE = 1115;
+    // pattern là kiểu đích, riêng CAST_TO_VARIANT là kiểu nguồn.
+    VARIANT_GET = 1130;
+    VARIANT_CAST = 1131;
+    CAST_TO_VARIANT = 1132;
+    // INTERVAL lịch, từ 1150 tới 1179.
+    CALENDAR_INTERVAL_MAKE = 1150;
+    CALENDAR_INTERVAL_ADD = 1151;
+    CALENDAR_INTERVAL_SUBTRACT = 1152;
+    CALENDAR_INTERVAL_NEGATE = 1153;
+    CALENDAR_INTERVAL_MULTIPLY = 1154;
+    CALENDAR_INTERVAL_DIVIDE = 1155;
+    CALENDAR_INTERVAL_TO_STRING = 1156;
+    CALENDAR_INTERVAL_FROM_STRING = 1157;
+    // unit là thành phần cần lấy.
+    CALENDAR_INTERVAL_EXTRACT = 1158;
+    CALENDAR_INTERVAL_TIMESTAMP_ADD = 1159;
+    // count bằng 1 khi ANSI.
+    CALENDAR_INTERVAL_DATE_ADD = 1160;
+    // Hai phép trừ khi bật spark.sql.legacy.interval.enabled.
+    CALENDAR_INTERVAL_SUBTRACT_TIMESTAMPS = 1161;
+    CALENDAR_INTERVAL_SUBTRACT_DATES = 1162;
+    CALENDAR_INTERVAL_HASH = 1163;
+    // CAST sang INTERVAL ANSI, count là trường đầu, index là trường cuối.
+    CALENDAR_INTERVAL_STRING_TO_YM = 1164;
+    CALENDAR_INTERVAL_STRING_TO_DT = 1165;
+    // TIMESTAMP nano giây, từ 1180 tới 1229. unit là LTZ hoặc NTZ của đầu vào.
+    TIMESTAMP_NANOS_CAST = 1180;
+    TIMESTAMP_NANOS_SECOND_FRACTION = 1181;
+    TIMESTAMP_NANOS_UNIX_SECONDS = 1182;
+    TIMESTAMP_NANOS_UNIX_MILLIS = 1183;
+    TIMESTAMP_NANOS_UNIX_MICROS = 1184;
+    TIMESTAMP_NANOS_UNIX_NANOS = 1185;
+    TIMESTAMP_NANOS_FROM_EPOCH = 1186;
+    TIMESTAMP_NANOS_TRUNC = 1187;
+    TIMESTAMP_NANOS_ADD_DAY_TIME = 1188;
+    TIMESTAMP_NANOS_ADD_MONTHS = 1189;
+    TIMESTAMP_NANOS_FROM_UTC = 1190;
+    TIMESTAMP_NANOS_TO_UTC = 1191;
+    // Kết quả của MAX_BY_K, MIN_BY_K, count bằng 1 là min_by.
+    TOP_BY_RESULT = 1230;
+    // Hàm trên BINARY đếm theo byte.
+    BINARY_SUBSTRING = 1020;
+    BINARY_OVERLAY = 1021;
+    BINARY_REVERSE = 1022;
+    BINARY_LPAD = 1023;
+    BINARY_RPAD = 1024;
+    JARO_WINKLER = 1025;
+    TRUNCATE_NUMBER = 1026;
+    GCD = 1027;
+    LCM = 1028;
+    BITMAP_BUCKET_NUMBER = 1030;
+    BITMAP_BIT_POSITION = 1031;
+    BITMAP_COUNT = 1032;
+    BITMAP_AND = 1033;
+    BITMAP_OR = 1034;
+    BITMAP_XOR = 1035;
+    BITMAP_ANDNOT = 1036;
+    // Đối số cuối là tên hàm như StaticInvoke của Spark.
+    VECTOR_COSINE_SIMILARITY = 1040;
+    VECTOR_INNER_PRODUCT = 1041;
+    VECTOR_L2_DISTANCE = 1042;
+    VECTOR_NORM = 1043;
+    VECTOR_NORMALIZE = 1044;
+    // Vùng đệm rồi tới từng phần trăm là hằng DOUBLE.
+    PERCENTILE_APPROX_RESULT = 1000;
+    // CharVarcharCodegenUtils, đối số là chuỗi và độ dài hằng.
+    CHAR_TYPE_WRITE_SIDE_CHECK = 950;
+    VARCHAR_TYPE_WRITE_SIDE_CHECK = 951;
+    READ_SIDE_PADDING = 952;
+    // Ngày giờ, từ 960 tới 999. Bản try dùng chế độ TRY.
+    PRECISE_TIMESTAMP = 960;
+    TRY_NEGATE = 961;
+    TRY_ABS = 962;
+    TRY_DATE_ADD = 963;
+    TRY_DATE_SUB = 964;
+    TRY_DATE_ADD_MONTHS = 965;
+    TRY_TIMESTAMP_ADD_INTERVAL = 966;
+    TRY_TIMESTAMP_ADD_MONTHS = 967;
+    TRY_INTERVAL_MULTIPLY = 968;
+    TRY_INTERVAL_DIVIDE = 969;
+    TRY_TIME_ADD_INTERVAL = 970;
+    MAKE_TIMESTAMP = 971;
+    MAKE_TIMESTAMP_FROM_TIME = 972;
+    // unit là SECOND, MILLISECOND hoặc MICROSECOND.
+    TIME_FROM = 973;
+    TIME_TO = 974;
+    FORMAT_TIMESTAMP = 975;
+    FORMAT_TIME = 976;
+    FRACTION_TO_TIMESTAMP = 977;
+    TO_TIME = 978;
+    MAKE_TIMESTAMP_ZONED = 979;
+    INTERVAL_DIV = 981;
+    NUMBER_TO_INTERVAL = 982;
+    INTERVAL_TO_NUMBER = 983;
+    TIME_TO_NUMBER = 984;
+    // TIMESTAMP cộng khoảng lịch hằng: count là tháng, index là ngày, seed là micro giây
+    TIMESTAMP_ADD_CALENDAR = 985;
+    TO_CSV = 940;
+    // pattern là đường dẫn: N<số byte>:<tên>, I<số>;, W, M.
+    // index của JSON_VALUE: onEmpty | onError<<2, 0 null, 1 lỗi, 2 DEFAULT.
+    JSON_VALUE = 1240;
+    // index: onEmpty | onError<<2 | wrapper<<4 | omitQuotes<<6.
+    JSON_QUERY = 1241;
+    // index là ON ERROR: 0 false, 1 true, 2 unknown, 3 lỗi.
+    JSON_EXISTS = 1242;
+    // pattern có một ký tự 0 hoặc 1 mỗi thành viên, 1 là chèn nguyên văn. count 1 là NULL ON NULL.
+    JSON_OBJECT = 1243;
+    // Vùng đệm byte của vector_sum, vector_avg đổi thành mảng.
+    VECTOR_RESULT = 1244;
+    // Hàm lẻ, từ 1270 tới 1319.
+    PARSE_URL = 1270;
+    TIME_BUCKET = 1271;
+    FROM_BASE32 = 1272;
+    FARM_FINGERPRINT = 1273;
+    HMAC = 1274;
+    AES_DECRYPT = 1275;
+    TRY_AES_DECRYPT = 1276;
+    AES_ENCRYPT = 1277;
+    // pattern là bốn số của DecimalFormat cách nhau bằng dấu phẩy.
+    FORMAT_NUMBER_PATTERN = 1278;
+    // Múi giờ của đối số nằm ở zones.
+    MAKE_TIMESTAMP_DATE_TIME_ZONED = 1279;
+    // Chuỗi có collation, unit là LCASE, LCASE_RTRIM hoặc BINARY_RTRIM.
+    COLLATION_KEY = 1330;
+    COLLATION_CONTAINS = 1331;
+    COLLATION_STARTS_WITH = 1332;
+    COLLATION_ENDS_WITH = 1333;
+    COLLATION_INSTR = 1334;
+    COLLATION_REPLACE = 1335;
+    COLLATION_SUBSTRING_INDEX = 1336;
+    COLLATION_GREATEST = 1371;
+    COLLATION_LEAST = 1372;
+    COLLATION_FIND_IN_SET = 1373;
+    // count: 0 cắt hai đầu, 1 cắt đầu, 2 cắt cuối
+    COLLATION_TRIM = 1374;
+    COLLATION_LOCATE = 1375;
+    COLLATION_TRANSLATE = 1376;
+    COLLATION_SPLIT_PART = 1377;
+    COLLATION_ARRAY_CONTAINS = 1380;
+    COLLATION_ARRAY_POSITION = 1381;
+    COLLATION_ARRAY_MIN = 1382;
+    COLLATION_ARRAY_MAX = 1383;
+    // count: 1 là tăng dần
+    COLLATION_SORT_ARRAY = 1384;
+    COLLATION_ARRAY_REMOVE = 1385;
+    COLLATION_ARRAY_UNIQUE = 1386;
+    COLLATION_ARRAY_INTERSECT = 1387;
+    COLLATION_ARRAY_EXCEPT = 1388;
+    COLLATION_ARRAYS_OVERLAP = 1389;
+    // might_contain trên bộ lọc bloom hằng
+    BLOOM_MIGHT_CONTAIN = 1350;
+    // from_json với kiểu lồng nhau, xem json_struct.rs.
+    FROM_JSON_STRUCT = 1360;
+    FROM_CSV = 1361;
+    RAISE_ERROR = 1370;
+    // from_xml: đối số STRING, pattern là cây tên trường, count là cột bản ghi hỏng
+    FROM_XML = 1440;
+    // to_xml: đối số STRUCT, unit là các tuỳ chọn ghi
+    TO_XML = 1441;
+    // Các hàm xpath: pattern là đường dẫn, kiểu kết quả chọn hàm
+    XPATH = 1442;
+    // Đổi vùng đệm DataType.json của schema_of_variant_agg thành chuỗi kiểu.
+    SCHEMA_JSON_SQL = 1410;
+    // Chuẩn hoá Unicode. Ký tự ngoài bảng ổn định do JVM tính.
+    NORMALIZE = 1411;
+  }
+  Function function = 1;
+  // ANSI khi biểu thức Spark báo lỗi, LEGACY khi nó trả về null hoặc quay vòng.
+  EvalMode mode = 2;
+  repeated Expression args = 3;
+  // Ký tự thoát của LIKE, đúng một ký tự, hoặc chuỗi thay của REGEXP_REPLACE.
+  string escape = 4;
+  // Đơn vị của TIMESTAMP_ADD và TIMESTAMP_DIFF, viết hoa như Spark.
+  string unit = 5;
+  // Hạt giống của MURMUR3_HASH và XXHASH64.
+  sint64 seed = 6;
+  // Số giá trị khác null của AT_LEAST_N_NON_NULLS, giới hạn của SPLIT_ITEM.
+  int32 count = 7;
+  // Biểu thức chính quy theo cú pháp của crate regex.
+  string pattern = 8;
+  int32 index = 9;
+  repeated TimeZoneRules zones = 10;
+}
+
+// Hàm bậc cao. Mỗi thân lambda dựng trên các cột outer_columns rồi tới các biến lambda.
+message HigherOrder {
+  enum Function {
+    FUNCTION_UNSPECIFIED = 0;
+    ARRAY_TRANSFORM = 1;
+    ARRAY_FILTER = 2;
+    ARRAY_EXISTS = 3;
+    ARRAY_FOR_ALL = 4;
+    ARRAY_AGGREGATE = 5;
+    ZIP_WITH = 6;
+    MAP_FILTER = 7;
+    TRANSFORM_KEYS = 8;
+    TRANSFORM_VALUES = 9;
+    MAP_ZIP_WITH = 10;
+    ARRAY_SORT = 11;
+  }
+  Function function = 1;
+  // Tính trên batch ngoài.
+  repeated Expression args = 2;
+  // aggregate có hai thân là gộp và kết thúc, array_sort không có thân.
+  repeated Expression lambdas = 3;
+  // Vị trí các cột ngoài mà thân dùng.
+  repeated uint32 outer_columns = 4;
+  // transform, filter: lambda có thêm biến chỉ số.
+  bool with_index = 5;
+  // exists theo logic ba trạng thái.
+  bool three_valued = 6;
+  // transform_keys: mã biểu thức dùng để ném lỗi khoá, và chính sách LAST_WIN.
+  uint32 error_id = 7;
+  bool last_win = 8;
+  // array_sort.
+  bool descending = 9;
+  bool nulls_first = 10;
+}
+
 // Lỗi Rust trả về cho JVM qua spark_engine_last_error.
 message EngineError {
   oneof kind {
@@ -246,6 +1549,12 @@ message EngineError {
     Cancelled cancelled = 4;
     // Lỗi của chính engine, gồm cả panic. JVM báo là INTERNAL_ERROR.
     string internal = 5;
+    // File có đặc điểm mà engine không đọc. Chỉ xảy ra lúc mở, JVM đọc lại file bằng Spark.
+    string unsupported_file = 6;
+    // Đọc byte hoặc giải mã file bị lỗi. Lúc mở thì JVM đọc lại file bằng Spark.
+    string file = 7;
+    // INTERNAL_ERROR mà Spark cũng ném ở trường hợp này, thông điệp giống hệt Spark.
+    string spark_internal = 8;
   }
 }
 
@@ -258,6 +1567,8 @@ message ExpressionError {
 
 message InputError {
   uint32 index = 1;
+  // Thông điệp qua giao diện C, dùng khi JVM không ghi nhận được ngoại lệ nào.
+  string message = 2;
 }
 
 message OutOfMemoryError {
@@ -278,4 +1589,197 @@ message OperatorMetrics {
   int64 output_batches = 2;
   // Thời gian tính của riêng toán tử, không gồm toán tử con.
   int64 elapsed_nanos = 3;
+  // Số row group bị bỏ nhờ thống kê, chỉ có ở ParquetScan.
+  int64 skipped_row_groups = 4;
+}
+
+// Lấy mẫu không hoàn lại, giữ dòng khi số ngẫu nhiên của nó nằm trong [lower, upper).
+message Sample {
+  double lower = 1;
+  double upper = 2;
+  sint64 seed = 3;
+}
+
+// Dãy số của RangeExec, mỗi lần chạy sinh phần của một partition.
+message RangeSource {
+  sint64 start = 1;
+  sint64 step = 2;
+  uint64 elements = 3;
+  uint32 slices = 4;
+}
+
+// Biên RANGE là hằng, giá trị đã đổi dấu khi xếp giảm dần.
+message RangeOffset {
+  sint64 high = 1;
+  uint64 low = 2;
+  double floating = 3;
+  bool months = 4;
+  uint32 expression_id = 5;
+  bool ansi = 6;
+  bool descending = 7;
+  bool nulls_first = 8;
+}
+
+// Mã hoá đầu vào thành nội dung file Parquet, đầu ra là file, data, rows, status, cột partition.
+message ParquetWrite {
+  repeated ParquetWriteColumn columns = 1;
+  repeated ParquetKeyValue metadata = 2;
+  ParquetCompression compression = 3;
+  int32 compression_level = 4;
+  ParquetTimestampType timestamp_type = 5;
+  // writeLegacyFormat: DECIMAL dạng FIXED_LEN_BYTE_ARRAY, ARRAY và MAP theo tên nhóm cũ.
+  bool legacy_decimal = 6;
+  // Chỉ đặt khi chế độ rebase là EXCEPTION.
+  optional sint32 min_date = 7;
+  optional sint64 min_timestamp = 8;
+  optional sint64 min_int96 = 9;
+  uint64 block_size = 10;
+  uint64 block_rows = 11;
+  uint64 page_size = 12;
+  uint64 page_rows = 13;
+  uint64 dictionary_page_size = 14;
+  bool dictionary = 15;
+  // 0 là không cắt ngắn.
+  uint32 statistics_truncate = 16;
+  uint32 column_index_truncate = 17;
+  // 0 là không giới hạn.
+  uint64 max_records_per_file = 18;
+  // Vị trí trong đầu vào của các cột partition, đầu ra thêm đúng các cột này sau status.
+  repeated uint32 partition_columns = 19;
+  // Vị trí trong đầu vào của từng cột cần ghi, cùng thứ tự với columns. Rỗng là mọi cột.
+  repeated uint32 data_columns = 20;
+  bool bloom_filter = 40;
+  uint64 bloom_max_bytes = 41;
+  repeated ParquetColumnSetting column_settings = 42;
+  repeated ParquetFieldId field_ids = 43;
+}
+
+// Cấu hình riêng một cột, không đặt thì theo cấu hình chung.
+message ParquetColumnSetting {
+  // Đường dẫn cột nối bằng dấu chấm.
+  string path = 1;
+  optional bool dictionary = 2;
+  optional bool bloom_filter = 3;
+  optional uint64 bloom_ndv = 4;
+  optional double bloom_fpp = 5;
+}
+
+// path là vị trí từ cột ngoài cùng vào trong.
+message ParquetFieldId {
+  repeated uint32 path = 1;
+  int32 id = 2;
+}
+
+message ParquetWriteColumn {
+  string name = 1;
+  bool nullable = 2;
+  bool utf8 = 3;
+  // ARRAY có một con, MAP có khoá rồi giá trị, STRUCT có các trường.
+  repeated ParquetWriteColumn children = 4;
+  // Chỉ có ở TIME: số chữ số phần lẻ của giây.
+  optional uint32 time_precision = 5;
+}
+
+message ParquetKeyValue {
+  string key = 1;
+  string value = 2;
+}
+
+enum ParquetCompression {
+  PARQUET_COMPRESSION_UNCOMPRESSED = 0;
+  PARQUET_COMPRESSION_SNAPPY = 1;
+  PARQUET_COMPRESSION_GZIP = 2;
+  PARQUET_COMPRESSION_ZSTD = 3;
+}
+
+enum ParquetTimestampType {
+  PARQUET_TIMESTAMP_TYPE_INT96 = 0;
+  PARQUET_TIMESTAMP_TYPE_MICROS = 1;
+  PARQUET_TIMESTAMP_TYPE_MILLIS = 2;
+}
+
+enum TextWriteFormat {
+  TEXT_WRITE_FORMAT_UNSPECIFIED = 0;
+  TEXT_WRITE_FORMAT_TEXT = 1;
+  TEXT_WRITE_FORMAT_CSV = 2;
+  TEXT_WRITE_FORMAT_JSON = 3;
+}
+
+// Ghi nội dung file TEXT, CSV, JSON chưa nén. Đầu ra giống ParquetWrite.
+message TextWrite {
+  TextWriteFormat format = 1;
+  repeated uint32 data_columns = 2;
+  repeated uint32 partition_columns = 3;
+  // 0 là không giới hạn.
+  uint64 max_records_per_file = 4;
+  bytes line_separator = 5;
+  // Chỉ dùng cho CSV.
+  bytes delimiter = 6;
+  // Các trường sau chỉ dùng cho JSON.
+  string shape = 7;
+  bool ignore_null_fields = 8;
+  bool second_offset = 9;
+  TimeZoneRules zone = 10;
+  // Cấu hình CSVOptions, dạng các phần <số byte>:<nội dung>, xem csv_text.rs.
+  string csv_settings = 20;
+  // Ba mẫu ngày giờ của JSON, dạng như trên. Rỗng là mặc định.
+  string json_formats = 21;
+  bool sort_keys = 22;
+  bool escape_non_ascii = 23;
+}
+
+// Một nút schema Avro đi song song kiểu của cột.
+message AvroWriteType {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_BOOLEAN = 1;
+    KIND_INT = 2;
+    KIND_LONG = 3;
+    KIND_FLOAT = 4;
+    KIND_DOUBLE = 5;
+    KIND_DECIMAL = 6;
+    KIND_BYTES = 7;
+    KIND_TIME = 8;
+    KIND_DATE = 9;
+    KIND_TIMESTAMP = 10;
+    KIND_ARRAY = 11;
+    KIND_MAP = 12;
+    KIND_STRUCT = 13;
+  }
+  Kind kind = 1;
+  // Schema là union [kiểu, null].
+  bool nullable = 2;
+  // Số byte fixed của DECIMAL.
+  uint32 size = 3;
+  // ARRAY có phần tử, MAP chỉ có giá trị, STRUCT có các trường.
+  repeated AvroWriteType children = 4;
+  // Hai trường sau chỉ có ở trường STRUCT không cho null.
+  string field_name = 5;
+  string field_schema = 6;
+}
+
+enum AvroCodec {
+  AVRO_CODEC_UNSPECIFIED = 0;
+  AVRO_CODEC_NULL = 1;
+  AVRO_CODEC_DEFLATE = 2;
+  AVRO_CODEC_SNAPPY = 3;
+  AVRO_CODEC_ZSTANDARD = 4;
+}
+
+// Ghi nội dung file Avro. Đầu ra giống ParquetWrite.
+message AvroWrite {
+  // Record gốc, mỗi con là một cột dữ liệu.
+  AvroWriteType schema = 1;
+  repeated uint32 data_columns = 2;
+  repeated uint32 partition_columns = 3;
+  // 0 là không giới hạn.
+  uint64 max_records_per_file = 4;
+  // Tiêu đề do DataFileWriter ghi, 16 byte cuối là marker được thay.
+  bytes header = 5;
+  AvroCodec codec = 6;
+  sint32 level = 7;
+  uint32 sync_interval = 8;
+  // Chỉ đặt khi chế độ rebase là EXCEPTION.
+  optional sint32 min_date = 9;
+  optional sint64 min_timestamp = 10;
 }
